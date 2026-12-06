@@ -6,6 +6,7 @@ import subprocess
 metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--format-version", "1", "--locked"],
     text=True,
+    encoding="utf-8",
 ))
 for package in metadata["packages"]:
     if "MPL-2.0" in (package.get("license") or ""):
