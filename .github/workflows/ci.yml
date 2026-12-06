@@ -31,7 +31,8 @@ jobs:
           version: 11.23.0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 26
+          # Active LTS, resolved at run time so the pin advances with the Node calendar.
+          node-version: lts/*
           cache: pnpm
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'

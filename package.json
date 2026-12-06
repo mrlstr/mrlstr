@@ -2,6 +2,9 @@
   "name": "mrlstr",
   "private": true,
   "packageManager": "pnpm@11.23.0",
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "build": "pnpm -r build"
   }

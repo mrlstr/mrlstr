@@ -27,7 +27,8 @@ to the desktop's loopback HTTP endpoint is reserved for M3.
 
 ## Build
 
-Install stable Rust 1.100 or later, Node.js 26, pnpm 11.23, and the Tauri 2
+Install stable Rust 1.100 or later, the Node.js Active LTS line (`.nvmrc` says
+`lts/*`; 26 as of December 2026), pnpm 11.23, and the Tauri 2
 platform prerequisites (https://v2.tauri.app/start/prerequisites/).
 On Linux install WebKitGTK 4.1 and GTK 3 development packages.
 On Windows use MSVC Build Tools and WebView2; on macOS use Xcode Command Line Tools.

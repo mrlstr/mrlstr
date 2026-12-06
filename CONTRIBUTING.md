@@ -25,4 +25,6 @@ cargo check -p mrlstr-desktop
 
 Install cargo-nextest and cargo-deny with `cargo install --locked`.
 Review dependency lockfile changes and keep GitHub Actions pinned to commit SHAs.
+Node follows the Active LTS line (`lts/*`); when a new line becomes Active LTS each
+October, raise `engines.node` in package.json in the same PR that adopts it.
 Follow CODE_OF_CONDUCT.md. Report vulnerabilities as described in SECURITY.md.
