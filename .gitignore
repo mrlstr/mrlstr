@@ -1,0 +1,13 @@
+/target/
+**/target/
+node_modules/
+**/node_modules/
+**/dist/
+**/src-tauri/gen/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+.agents/skills/

@@ -1,0 +1,16 @@
+[package]
+name = "mrlstr-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "MCP registry and server scaffold for Mr. Lister"
+license = "MIT"
+
+[dependencies]
+mrlstr-core.workspace = true
+rmcp.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "mrlstr-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Mr. Lister desktop shell"
+license = "FSL-1.1-MIT"
+
+[lib]
+name = "mrlstr_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+tauri.workspace = true
+
+[lints]
+workspace = true

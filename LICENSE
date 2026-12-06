@@ -1,0 +1,18 @@
+Mr. Lister uses a split license, not a choice of licenses.
+
+MIT (see LICENSE-MIT):
+- crates/mrlstr-core
+- crates/mrlstr-mcp
+- crates/mrlstr-mcp-stdio
+- the public file format and its specifications
+- first-party repository tooling and documentation outside apps/ and mrlstr-sync
+
+FSL-1.1-MIT (see LICENSE-FSL):
+- apps/
+- crates/mrlstr-sync
+
+Each FSL version receives an irrevocable MIT license effective on the second
+anniversary of the date that version is made available.
+
+Generated template assets and other third-party material
+retain their upstream copyright notices and licenses.

@@ -1,0 +1,12 @@
+[package]
+name = "mrlstr-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Reserved Backups and Devices implementation for Mr. Lister"
+license = "FSL-1.1-MIT"
+
+[lints]
+workspace = true

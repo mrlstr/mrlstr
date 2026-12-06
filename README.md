@@ -1,0 +1,59 @@
+# Mr. Lister
+
+Your lists. Your files. Mr. Lister is a local-first list workspace for people
+and their agents. Each space owns a small SHA-256 Git repository of readable
+files, with a disposable SQLite index for queries. The shared Rust core will
+own writes and enforce grants; the desktop and MCP layers are clients of that
+core. Backups and Devices will add encrypted sync without taking ownership of
+your data.
+
+## Status
+
+M0 foundation only: Rust workspace, real SHA-256 repository test, fail-closed
+MCP registry, empty sync modules, and a vanilla TypeScript + Vite Tauri 2 shell.
+No list mutation, authentication, pairing, sync, or production agent access yet.
+The stdio executable serves the scaffold directly; authenticated forwarding
+to the desktop's loopback HTTP endpoint is reserved for M3.
+
+## Layout and profiles
+
+- `crates/mrlstr-core`: domain, repository, index, profile paths (MIT).
+- `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP scaffold (MIT).
+- `crates/mrlstr-sync`: future Backups and Devices (FSL-1.1-MIT).
+- `apps/desktop`: desktop shell (FSL-1.1-MIT).
+- `docs/adr`: architectural decisions.
+- Profile data: `~/MrLister/<profile>/`; private state: `~/.mrlstr/<profile>/`.
+  The profile manifest is not a parent repository. Each space is independent.
+
+## Build
+
+Install stable Rust 1.100 or later, Node.js 26, pnpm 11.23, and the Tauri 2
+platform prerequisites (https://v2.tauri.app/start/prerequisites/).
+On Linux install WebKitGTK 4.1 and GTK 3 development packages.
+On Windows use MSVC Build Tools and WebView2; on macOS use Xcode Command Line Tools.
+
+```text
+cargo install cargo-nextest --locked
+cargo install cargo-deny --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
+cargo deny check
+pnpm install --frozen-lockfile
+pnpm -r build
+cargo check -p mrlstr-desktop
+pnpm --filter @mrlstr/desktop tauri dev
+```
+
+The core SHA-256 test uses vendored git2 0.22.0-rc.1, not system Git.
+A compatible system Git is required to clone this SHA-256 monorepo.
+Rust lint/test checks use Tauri's development context and do not need dist;
+release packaging requires the frontend build first. Do not add Git-based
+Cargo or pnpm dependencies from SHA-256 repositories.
+
+## License
+
+This is a split license, not dual licensing. Core, MCP, stdio, and the public
+file format are MIT. Applications and sync are FSL-1.1-MIT, converting each
+version to MIT two years after it is made available. See LICENSE, LICENSE-MIT,
+and LICENSE-FSL. Third-party vendored material retains its own licenses.

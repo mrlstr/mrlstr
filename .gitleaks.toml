@@ -1,0 +1,4 @@
+title = "Mr. Lister secret scanning"
+
+[extend]
+useDefault = true

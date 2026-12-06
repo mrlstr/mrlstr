@@ -1,0 +1,20 @@
+[package]
+name = "mrlstr-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Local domain, repository, index, and permission foundation for Mr. Lister"
+license = "MIT"
+
+[dependencies]
+git2.workspace = true
+rusqlite.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
