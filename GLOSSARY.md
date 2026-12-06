@@ -75,3 +75,15 @@ A **Profile** whose readable data exists only while unlocked.
 
 **Corporate Profile**:
 An **Ephemeral Profile** whose continued access depends on a renewable authority lease.
+
+**mrlstr**:
+The single machine-facing identifier for Mr. Lister: the MCP server id, the crate and binary prefix, the skill name, and the GitHub org. Product copy says Mr. Lister; agents and config say mrlstr.
+_Avoid_: mr-lister, lister, MrLister
+
+**Task Board**:
+A **List** whose **Items** are tasks with an owner, a status, and a blocked-by relation, used by people and **Agents** to share work.
+_Avoid_: Queue, swarm, backlog (in product copy)
+
+**Claim**:
+A **Write** that sets the owner of an unowned task **Item** and fails if an owner is already set, so concurrent **Agents** cannot take the same task.
+_Avoid_: Assign (when the actor takes the task for itself)
