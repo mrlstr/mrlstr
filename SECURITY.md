@@ -12,8 +12,9 @@ no network listener is started, and no agent permissions have been implemented.
 
 ## Reporting a vulnerability
 
-Email security@mrlstr.com. Do not report vulnerabilities or include private
-data in public issues. Include affected versions, reproduction steps, impact,
+Use GitHub private vulnerability reporting: open the Security tab of this
+repository and choose "Report a vulnerability". Do not report vulnerabilities
+or include private data in public issues. Include affected versions, reproduction steps, impact,
 and a minimal proof of concept without real user data.
 
 We aim to acknowledge reports within 3 working days and agree remediation
