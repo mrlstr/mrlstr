@@ -10,6 +10,23 @@
 - M0 is a scaffold. Never represent unavailable handlers, pairing, or sync as implemented.
 - Commit messages: conventional commit subjects with an imperative description, body explains why. Include `Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>` when an agent authored the change.
 
+## Versions policy
+
+Run on the active version of every layer and advance with each ecosystem's calendar. Dependabot proposes; a reviewer merges a major unless the changelog shows a breaking change that touches us.
+
+| Layer | Active means | Pin |
+|---|---|---|
+| Rust | current stable (Rust has no LTS) | `rust-toolchain.toml` = `stable`; `rust-version` in Cargo.toml is the floor, stable minus two |
+| Crates | latest stable major | Dependabot `rust` group weekly; `cargo deny` advisories |
+| Node | Active LTS line | `lts/*` in CI and `.nvmrc`; `engines.node` floor equals the current Active LTS major, raised each October |
+| pnpm | latest major | `packageManager` in package.json, bumped by hand each quarter |
+| TypeScript, Vite, Tauri CLI | latest stable major once the Tauri template supports it | Dependabot `frontend` group |
+| Tauri crates | latest stable 2.x | Dependabot `rust` group |
+| GitHub Actions | latest stable major on the node24 runtime, pinned to a full commit SHA | see agent-kit CHECKLIST.md |
+| Runner images | newest GA image, named explicitly (no `-latest`) | recheck when GitHub promotes a new image |
+| Git on user machines | 2.42 or newer (SHA-256 repositories) | docs/adr/0001 |
+| OS support | current and previous major of Windows and macOS; two newest Ubuntu LTS lines | README and bundle targets |
+| WebView | whatever the supported OS ships; not pinnable | covered by the OS support row |
 ## Agent skills
 
 Skills install from `skills-lock.json` into the ignored `.agents/skills/` directory.
