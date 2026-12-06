@@ -15,7 +15,7 @@ mrlstr-core = { path = "crates/mrlstr-core", version = "0.1.0" }
 mrlstr-mcp = { path = "crates/mrlstr-mcp", version = "0.1.0" }
 git2 = { version = "=0.22.0-rc.1", features = ["vendored-libgit2"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-ulid = "1"
+ulid = "3"
 tempfile = "3"
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["macros", "rt", "io-std"] }
