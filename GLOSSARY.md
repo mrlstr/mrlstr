@@ -25,11 +25,17 @@ The default presentation of a **List**: checklist, table, kanban, or cards.
 **Field**:
 A named, typed value available on the **Items** in a **List**.
 
+**Secret Field**:
+A **Field** whose values are kept encrypted inside the **Space**'s own files, so they stay private even in history, and are hidden from **Agents** unless they hold **Reveal**.
+
 **View**:
 A saved presentation of a **List**, including filtering, ordering, and grouping.
 
+**List Template**:
+A named preset of **Kind**, **Fields**, **Views**, and optional **Commit Template** used to create a new **List**.
+
 **Context Entry**:
-A named piece of shared agent memory belonging to a **Space**.
+A named piece of shared agent memory belonging to a **Space**. Versioned like **Items**, readable by every **Agent** with **Read** on the **Space**, and may expire after a time limit the writer sets.
 
 **Agent**:
 A named, paired software actor with access limited by its **Grants**.
@@ -47,6 +53,9 @@ A **Grant** level allowing reads and submission of **Proposals**, not direct cha
 **Write**:
 A **Grant** level allowing direct changes subject to required deletion confirmation.
 
+**Reveal**:
+Permission for an **Agent** to read the plaintext of **Secret Fields** in one **Space**. Separate from **Read**, **Propose**, and **Write**; never implied by them.
+
 **Actor**:
 The person or **Agent** responsible for a logical change.
 
@@ -55,6 +64,9 @@ A group of changes attributed to one logical operation and one **Actor**.
 
 **Commit**:
 An attributed historical version recording a logical change in one **Space**.
+
+**Commit Template**:
+The pattern a **List** uses to phrase the subject line of the **Commits** made to it.
 
 **Proposal**:
 A change submitted by an **Agent** for human acceptance or rejection.
@@ -79,6 +91,9 @@ An **Ephemeral Profile** whose continued access depends on a renewable authority
 **mrlstr**:
 The single machine-facing identifier for Mr. Lister: the MCP server id, the crate and binary prefix, the skill name, and the GitHub org. Product copy says Mr. Lister; agents and config say mrlstr.
 _Avoid_: mr-lister, lister, MrLister
+
+**Keychain Reference**:
+A **Field** value that points at a credential kept in the operating system's keychain instead of holding the credential itself. Credentials never live in a **Space**.
 
 **Task Board**:
 A **List** whose **Items** are tasks with an owner, a status, and a blocked-by relation, used by people and **Agents** to share work.
