@@ -6,7 +6,7 @@
   "required": ["format", "id", "name", "kind"],
   "properties": {
     "format": { "const": 1 },
-    "id": { "type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$" },
+    "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
     "name": { "type": "string", "minLength": 1 },
     "kind": { "enum": ["checklist", "table", "kanban", "cards"] },
     "fields": {

@@ -89,7 +89,9 @@ id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 name = "Home"
 ```
 
-The ULID is the stable Space identity, independent of its slug. `confirm_deletes`
+The ULID is the stable Space identity, independent of its slug.
+Cloning a Space as a template assigns the clone a new `id`; Lists and Items keep theirs.
+`confirm_deletes`
 requires human confirmation for Agent deletions, including history operations
 that delete content; it does not elevate a Grant or implement Proposals.
 
@@ -289,8 +291,10 @@ selection API exists.
 prepared tree, then creates one new `restore_list` Commit, preserving the
 historical List/Item identities and leaving unrelated paths untouched. Resolve
 renamed Lists by manifest ULID; reject a colliding current path or absent
-historical List as Validation/NotFound rather than merging. Restore cannot
-produce a merge conflict.
+historical List as Validation/NotFound rather than merging. Preflight every
+restored Item ULID against the other current Lists in the Space; if any is
+present, reject with `Conflict { items }` before publishing. Restore cannot
+produce a merge conflict; identity collisions are detected by preflight, not Git.
 
 Revert and undo simulate merges without touching the worktree. On conflict,
 abort with `Conflict { items }` containing conflicting Item ULIDs, leave HEAD,
@@ -352,27 +356,33 @@ CREATE TABLE spaces (
   confirm_deletes INTEGER NOT NULL CHECK (confirm_deletes IN (0, 1))
 );
 CREATE TABLE lists (
-  id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  id TEXT NOT NULL, space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   name TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
-  UNIQUE (space_id, path)
+  PRIMARY KEY (space_id, id), UNIQUE (space_id, path)
 );
 CREATE TABLE fields (
-  list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL, list_id TEXT NOT NULL,
   key TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL,
   options_json TEXT NOT NULL, sort TEXT,
-  secret INTEGER NOT NULL CHECK (secret IN (0, 1)), PRIMARY KEY (list_id, key)
+  secret INTEGER NOT NULL CHECK (secret IN (0, 1)),
+  PRIMARY KEY (space_id, list_id, key),
+  FOREIGN KEY (space_id, list_id) REFERENCES lists(space_id, id) ON DELETE CASCADE
 );
 CREATE TABLE items (
-  id TEXT PRIMARY KEY, list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+  id TEXT NOT NULL, space_id TEXT NOT NULL, list_id TEXT NOT NULL,
   title TEXT NOT NULL, done INTEGER CHECK (done IN (0, 1)), sort TEXT NOT NULL,
   created TEXT NOT NULL, body TEXT NOT NULL, fields_json TEXT NOT NULL,
-  path TEXT NOT NULL, blob_oid TEXT NOT NULL, UNIQUE (list_id, path)
+  path TEXT NOT NULL, blob_oid TEXT NOT NULL,
+  PRIMARY KEY (space_id, id),
+  FOREIGN KEY (space_id, list_id) REFERENCES lists(space_id, id) ON DELETE CASCADE,
+  UNIQUE (space_id, list_id, path)
 );
 CREATE TABLE item_fields (
-  item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  space_id TEXT NOT NULL, item_id TEXT NOT NULL,
   key TEXT NOT NULL, kind TEXT NOT NULL, text_value TEXT, num_value REAL,
   date_value TEXT, bool_value INTEGER CHECK (bool_value IN (0, 1)),
-  PRIMARY KEY (item_id, key)
+  PRIMARY KEY (space_id, item_id, key),
+  FOREIGN KEY (space_id, item_id) REFERENCES items(space_id, id) ON DELETE CASCADE
 );
 CREATE TABLE context_entries (
   space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -385,6 +395,9 @@ CREATE TABLE meta (
   format INTEGER NOT NULL, head_oid TEXT
 );
 ```
+
+Item and List ULIDs are unique within a Space, not across a Profile, because a
+cloned Space keeps them; a cloned Space receives a new Space ULID.
 
 Enable foreign keys. `meta` stores index format and last indexed HEAD OID per
 Space (NULL for unborn HEAD); unsupported index formats trigger rebuild, not
@@ -501,7 +514,7 @@ test seam; keep serializer/schema tests at their necessary format seam.
 | `index_equals_rebuild` | Delete disposable database, rebuild, compare every logical row with original (excluding incidental SQLite layout). |
 | `oid_64_chars_end_to_end` | Every real OID remains 64 hex characters through API, history, and index; no 40-char assumptions. |
 | `watcher_external_changes` | Debounced touched-path re-index equals rebuild; external edits surface state and never create a Commit. |
-| `history_restore_and_conflict` | Restore earlier List only; revert/undo conflict returns ids, leaves no markers/dirty worktree; Batch lookup spans granted Spaces. |
+| `history_restore_and_conflict` | Restore earlier List only; restore rejects Item ULIDs present in another current List; revert/undo conflict returns ids, leaves no markers/dirty worktree; Batch lookup spans granted Spaces. |
 | `context_ttl_and_rebuild` | Set/get/list/delete, author/updated, expiry survives rebuild, shared Read, caps, no automatic expiry Commit. |
 | `json_schema_serializer_output` | Parse core serializer output and validate against all three JSON Schema 2020-12 files; also reject reserved Field keys, bad ULIDs/types, and invalid timestamps with format checking enabled. |
 | `windows_paths_crlf_longpaths` | Full suite on Windows, paths beyond 260 characters, external CRLF ingestion, core LF output, autocrlf off and longpaths on. |
