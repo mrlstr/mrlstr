@@ -20,6 +20,8 @@ importers:
         specifier: ^8.0.16
         version: 8.4.0
 
+  packages/schema: {}
+
 packages:
 
   '@oxc-project/types@0.160.0':

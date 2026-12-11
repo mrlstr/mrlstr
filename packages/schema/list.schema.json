@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mrlstr.org/schema/list.schema.json",
+  "title": "Mr. Lister List manifest, format v1",
+  "type": "object",
+  "required": ["format", "id", "name", "kind"],
+  "properties": {
+    "format": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$" },
+    "name": { "type": "string", "minLength": 1 },
+    "kind": { "enum": ["checklist", "table", "kanban", "cards"] },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["key", "name", "type"],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "not": { "enum": ["id", "title", "done", "sort", "created", "parent"] }
+          },
+          "name": { "type": "string", "minLength": 1 },
+          "type": {
+            "enum": ["text", "number", "date", "select", "multiselect", "checkbox", "url", "rating", "relation"]
+          },
+          "options": { "type": "object" },
+          "sort": { "type": "string" },
+          "secret": { "type": "boolean", "default": false }
+        },
+        "additionalProperties": true
+      }
+    },
+    "views": { "type": "array", "items": { "type": "object" } },
+    "commit": {
+      "type": "object",
+      "properties": { "template": { "type": "string" } },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
