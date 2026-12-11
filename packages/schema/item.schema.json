@@ -6,10 +6,10 @@
   "required": ["id", "title", "sort", "created"],
   "properties": {
     "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
-    "title": { "type": "string", "minLength": 1 },
+    "title": { "type": "string", "minLength": 1, "pattern": "\\S" },
     "done": { "type": "boolean" },
-    "sort": { "type": "string" },
-    "created": { "type": "string", "format": "date-time" },
+    "sort": { "type": "string", "minLength": 1, "pattern": "^[ -~]+$" },
+    "created": { "type": "string", "format": "date-time", "pattern": "Z$" },
     "parent": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" }
   },
   "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
