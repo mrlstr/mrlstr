@@ -2,7 +2,7 @@
 
 use std::{error::Error, fs, path::Path};
 
-use mrlstr_core::ListManifest;
+use mrlstr_core::{ListManifest, ProfileManifest, SpaceManifest};
 use serde_json::{Value, json};
 
 const LIST: &str = r#"format = 1
@@ -18,8 +18,9 @@ options = { choices = ["new", "finished"] }
 name = "All"
 "#;
 
-fn validator() -> Result<jsonschema::Validator, Box<dyn Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/schema/list.schema.json");
+fn validator(name: &str) -> Result<jsonschema::Validator, Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../packages/schema/{name}.schema.json"));
     let schema: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     Ok(jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
@@ -27,12 +28,76 @@ fn validator() -> Result<jsonschema::Validator, Box<dyn Error>> {
         .build(&schema)?)
 }
 
+const PROFILE: &str = r#"format = 1
+id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+[author]
+name = "Fixture"
+email = "fixture@mrlstr.local"
+[[spaces]]
+name = "Home"
+slug = "home"
+path = "home"
+[[templates]]
+name = "Reading"
+kind = "table"
+future = { arbitrary = true }
+"#;
+
+const SPACE: &str = r#"format = 1
+id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+name = "Home"
+icon = "home"
+color = "blue"
+confirm_deletes = true
+"#;
+
 #[test]
 fn json_schema_serializer_output() -> Result<(), Box<dyn Error>> {
+    for (name, output) in [
+        ("profile", ProfileManifest::parse(PROFILE)?.to_toml()?),
+        ("space", SpaceManifest::parse(SPACE)?.to_toml()?),
+        ("list", ListManifest::parse(LIST)?.to_toml()?),
+    ] {
+        let generic: toml::Value = toml::from_str(&output)?;
+        let value = serde_json::to_value(generic)?;
+        let validator = validator(name)?;
+        assert!(
+            validator.is_valid(&value),
+            "{name}: {:?}",
+            validator.iter_errors(&value).collect::<Vec<_>>()
+        );
+        for invalid_id in [
+            "bad",
+            "81ARZ3NDEKTSV4RRFFQ69G5FAX",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAI",
+        ] {
+            let mut invalid = value.clone();
+            invalid["id"] = json!(invalid_id);
+            assert!(!validator.is_valid(&invalid), "{name}: {invalid_id}");
+        }
+        let mut invalid = value.clone();
+        invalid["format"] = json!(2);
+        assert!(!validator.is_valid(&invalid), "{name}: future format");
+        if name == "profile" {
+            invalid = value.clone();
+            invalid["author"]["email"] = json!(42);
+            assert!(!validator.is_valid(&invalid));
+            invalid = value.clone();
+            invalid["spaces"][0]["slug"] = json!("Bad/slug");
+            assert!(!validator.is_valid(&invalid));
+        } else if name == "space" {
+            invalid = value.clone();
+            invalid["confirm_deletes"] = json!("true");
+            assert!(!validator.is_valid(&invalid));
+            invalid = value.clone();
+            invalid["name"] = json!("");
+            assert!(!validator.is_valid(&invalid));
+        }
+    }
     let output = ListManifest::parse(LIST)?.to_toml()?;
     let generic: toml::Value = toml::from_str(&output)?;
     let value = serde_json::to_value(generic)?;
-    let validator = validator()?;
+    let validator = validator("list")?;
     assert!(
         validator.is_valid(&value),
         "{:?}",
