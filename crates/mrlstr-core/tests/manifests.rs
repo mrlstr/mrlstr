@@ -152,8 +152,18 @@ fn manifest_validation_rejects_bad_inputs() -> Result<(), Box<dyn Error>> {
         "../outside",
         "/outside",
         "C:\\outside",
+        "C:outside",
+        "C:/outside",
+        "//server/share",
+        "\\\\server\\share",
         "..\\outside",
         "home/../../outside",
+        ".",
+        "home/.",
+        "./home",
+        "home/../inside",
+        "home//inside",
+        "home/",
         "",
     ] {
         assert!(
@@ -201,6 +211,47 @@ fn profile_paths_validate_containment_and_parent_uniqueness() -> Result<(), Box<
     assert!(duplicate.validate().is_err());
     duplicate.spaces[1].path = "second".into();
     duplicate.validate()?;
+    Ok(())
+}
+
+#[test]
+fn profile_paths_reject_backslashes_on_every_platform() -> Result<(), Box<dyn Error>> {
+    let input = PROFILE.replace("path = \"home\"", r"path = 'home\linked'");
+    assert!(matches!(
+        ProfileManifest::parse(&input),
+        Err(mrlstr_core::Error::Validation(_))
+    ));
+    let mut profile = ProfileManifest::parse(PROFILE)?;
+    profile.spaces[0].path = r"home\linked".into();
+    let root = tempfile::tempdir()?;
+    assert!(matches!(
+        profile.validate_paths(root.path()),
+        Err(mrlstr_core::Error::Validation(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn profile_paths_accept_normal_nested_relative_paths() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir_all(root.path().join("home/inside"))?;
+    let input = PROFILE.replace("path = \"home\"", r#"path = "home/inside""#);
+    ProfileManifest::parse(&input)?.validate_paths(root.path())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_paths_reject_symlink_named_with_literal_backslash() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(outside.path(), root.path().join(r"home\linked"))?;
+    let mut profile = ProfileManifest::parse(PROFILE)?;
+    profile.spaces[0].path = r"home\linked".into();
+    assert!(matches!(
+        profile.validate_paths(root.path()),
+        Err(mrlstr_core::Error::Validation(_))
+    ));
     Ok(())
 }
 

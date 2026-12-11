@@ -16,7 +16,7 @@
 use std::{
     collections::HashSet,
     fmt::Write as _,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -259,7 +259,7 @@ impl ProfileManifest {
         let root = root.canonicalize()?;
         for space in &self.spaces {
             let mut candidate = root.clone();
-            for component in relative_path(&space.path)?.components() {
+            for component in space.path.components() {
                 candidate.push(component);
                 match candidate.symlink_metadata() {
                     Ok(_) => {
@@ -428,36 +428,23 @@ fn nonempty(value: &str, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn relative_path(path: &Path) -> Result<PathBuf, Error> {
+fn relative_path(path: &Path) -> Result<&Path, Error> {
     let text = path
         .to_str()
         .ok_or_else(|| Error::Validation("space path is not UTF-8".into()))?;
-    // Treat both platform separators identically, even when validating on Unix.
-    if text.is_empty() || text.contains([':', '\0']) || text.starts_with(['/', '\\']) {
+    // Reject backslashes: shared manifests must not confuse Unix filenames with Windows separators.
+    if text.is_empty() || text.contains(['\\', ':', '\0']) || text.starts_with('/') {
         return Err(Error::Validation("space path must be relative".into()));
     }
-    let portable = PathBuf::from(text.replace('\\', "/"));
-    let mut normalized = PathBuf::new();
-    for component in portable.components() {
-        match component {
-            Component::Normal(part) => normalized.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(Error::Validation(
-                    "space path must not contain traversal".into(),
-                ));
-            }
-            Component::Prefix(_) | Component::RootDir => {
-                return Err(Error::Validation("space path must be relative".into()));
-            }
-        }
-    }
-    if normalized.as_os_str().is_empty() {
+    if text
+        .split('/')
+        .any(|component| matches!(component, "" | "." | ".."))
+    {
         return Err(Error::Validation(
-            "space path must name a child repository".into(),
+            "space path must not contain empty or traversal components".into(),
         ));
     }
-    Ok(normalized)
+    Ok(path)
 }
 
 mod ulid_string {
