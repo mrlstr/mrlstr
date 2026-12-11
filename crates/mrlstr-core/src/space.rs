@@ -1,0 +1,117 @@
+//! Repository-backed Space handle with a format-only write gate.
+//!
+//! Actual mutations, Actor checks, clean-worktree enforcement, and attributed
+//! Commits belong to later M1 tickets. `ensure_writable` is their mandatory
+//! format preflight, not an authorization decision or a mutation API.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use git2::{ObjectFormat, Repository};
+
+use crate::{Error, FormatState, ListManifest, SpaceManifest};
+
+/// An opened SHA-256 Space repository with immutable format state.
+#[derive(Debug)]
+pub struct Space {
+    root: PathBuf,
+    state: FormatState<SpaceManifest>,
+}
+
+impl Space {
+    /// Open an exact Space repository and detect unsupported manifest formats.
+    ///
+    /// # Errors
+    /// Rejects invalid repositories, paths, supported manifests, or unknown
+    /// lower formats. Higher formats succeed with a read-only handle.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let root = path.canonicalize()?;
+        let repository = Repository::open(&root)?;
+        if repository.object_format() != ObjectFormat::Sha256
+            || repository
+                .workdir()
+                .is_none_or(|workdir| workdir.canonicalize().ok().as_ref() != Some(&root))
+        {
+            return Err(Error::Validation(
+                "space must be an exact SHA-256 worktree root".into(),
+            ));
+        }
+        let state = read_state(&root)?;
+        Ok(Self { root, state })
+    }
+
+    /// Initial manifest state; future content is available only as opaque TOML.
+    pub const fn state(&self) -> &FormatState<SpaceManifest> {
+        &self.state
+    }
+
+    /// Whether open detected a higher format in this Space or one of its Lists.
+    pub const fn is_read_only(&self) -> bool {
+        self.state.is_read_only()
+    }
+
+    /// Reject writes before touching files, the Git index, or history.
+    ///
+    /// # Errors
+    /// Returns [`Error::Format`] for future manifests, including external format
+    /// changes after open. Filesystem and validation errors also prevent writes.
+    /// This format-only gate does not authorize the Actor or perform a write.
+    pub fn ensure_writable(&self) -> Result<(), Error> {
+        self.state.ensure_writable()?;
+        read_state(&self.root)?.ensure_writable()
+    }
+}
+
+fn read_state(root: &Path) -> Result<FormatState<SpaceManifest>, Error> {
+    let input = fs::read_to_string(contained(root, &root.join("_space.toml"))?)?;
+    let state = SpaceManifest::read(&input)?;
+    if state.is_read_only() {
+        return Ok(state);
+    }
+    let lists = root.join("lists");
+    let entries = match fs::read_dir(contained_optional(root, &lists)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = contained(root, &entry.path())?;
+        if !path.is_dir() {
+            continue;
+        }
+        let manifest = path.join("_list.toml");
+        let content = match fs::read_to_string(contained_optional(root, &manifest)?) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let FormatState::ReadOnly { found, .. } = ListManifest::read(&content)? {
+            return Ok(FormatState::ReadOnly {
+                found,
+                raw: toml::from_str(&input)?,
+            });
+        }
+    }
+    Ok(state)
+}
+
+fn contained(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    let resolved = path.canonicalize()?;
+    if !resolved.starts_with(root) {
+        return Err(Error::Validation("manifest path escapes Space".into()));
+    }
+    Ok(resolved)
+}
+
+fn contained_optional(root: &Path, path: &Path) -> Result<PathBuf, Error> {
+    match contained(root, path) {
+        Ok(path) => Ok(path),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(path.to_path_buf())
+        }
+        Err(error) => Err(error),
+    }
+}

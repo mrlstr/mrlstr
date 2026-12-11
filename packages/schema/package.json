@@ -4,6 +4,8 @@
   "private": false,
   "license": "MIT",
   "files": [
+    "profile.schema.json",
+    "space.schema.json",
     "list.schema.json",
     "item.schema.json",
     "context-entry.schema.json"

@@ -1,10 +1,24 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
-//! M0 defines vocabulary and storage entry points, not mutation or permission APIs.
+//! Manifest validation and format policy are implemented; mutation and permission
+//! APIs beyond the format write gate remain later M1 tickets.
+
+#![forbid(unsafe_code)]
 
 pub mod domain;
+pub mod error;
+pub mod format;
 pub mod index;
+pub mod manifest;
 pub mod profile;
 pub mod repository;
+pub mod slug;
+pub mod space;
 
 pub use domain::{Grant, GrantLevel, Item, Kind, List, Space};
+pub use error::Error;
+pub use format::FormatState;
+pub use manifest::{
+    Author, CommitTemplate, FORMAT, Field, FieldType, ListManifest, ProfileManifest, SpaceManifest,
+    SpaceReference,
+};
