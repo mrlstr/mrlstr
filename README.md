@@ -9,15 +9,18 @@ your data.
 
 ## Status
 
-M0 foundation only: Rust workspace, real SHA-256 repository test, fail-closed
-MCP registry, empty sync modules, and a vanilla TypeScript + Vite Tauri 2 shell.
+M0 foundation plus M1 manifests: validated Profile/Space/List TOML, canonical
+serialization, portable slugs, and a repository-backed forward-format write gate.
+The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
+Tauri 2 shell remain scaffolds.
 No list mutation, authentication, pairing, sync, or production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
 
 ## Layout and profiles
 
-- `crates/mrlstr-core`: domain, repository, index, profile paths (MIT).
+- `crates/mrlstr-core`: domain, manifests, slugs, format policy, Space handle,
+  repository, index foundation, profile paths (MIT).
 - `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP scaffold (MIT).
 - `crates/mrlstr-sync`: future Backups and Devices (FSL-1.1-MIT).
 - `apps/desktop`: desktop shell (FSL-1.1-MIT).
