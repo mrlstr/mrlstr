@@ -9,8 +9,10 @@ your data.
 
 ## Status
 
-M0 foundation plus M1 manifests: validated Profile/Space/List TOML, canonical
-serialization, portable slugs, and a repository-backed forward-format write gate.
+M0 foundation plus M1 manifests and documents: validated Profile/Space/List TOML,
+Item and Context Entry Markdown, canonical serialization, portable slugs, and a
+repository-backed forward-format write gate. Secret envelopes are reserved only;
+encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
 No list mutation, authentication, pairing, sync, or production agent access yet.
@@ -19,7 +21,8 @@ to the desktop's loopback HTTP endpoint is reserved for M3.
 
 ## Layout and profiles
 
-- `crates/mrlstr-core`: domain, manifests, slugs, format policy, Space handle,
+- `crates/mrlstr-core`: domain, manifests, Item/Context Entry documents, slugs,
+  format policy, Space handle,
   repository, index foundation, profile paths (MIT).
 - `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP scaffold (MIT).
 - `crates/mrlstr-sync`: future Backups and Devices (FSL-1.1-MIT).

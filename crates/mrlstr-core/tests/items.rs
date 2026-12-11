@@ -1,6 +1,7 @@
 //! Item and Context Entry format contracts through the public document seam.
 
 use mrlstr_core::{ContextEntryDocument, FieldValue, ItemDocument, ListManifest};
+use serde_json::Number;
 use std::error::Error;
 
 const LIST: &str = "format = 1\nid = \"01ARZ3NDEKTSV4RRFFQ69G5FAX\"\nname = \"Reading\"\nkind = \"checklist\"\n[[fields]]\nkey = \"status\"\nname = \"Status\"\ntype = \"select\"\n";
@@ -204,5 +205,165 @@ fn context_ttl_and_rebuild_format_reservations() -> Result<(), Box<dyn Error>> {
     context.to_markdown()?;
     context.expires = None;
     assert!(!context.to_markdown()?.contains("expires:"));
+    Ok(())
+}
+
+#[test]
+fn all_field_types_round_trip_and_reject_wrong_shapes() -> Result<(), Box<dyn Error>> {
+    for (kind, raw) in [
+        ("text", "\"escaped \\\"quote\\\" and \\nline\""),
+        ("number", "42.0"),
+        ("date", "\"2026-12-11\""),
+        ("select", "\"new\""),
+        ("multiselect", "[\"second\", \"first\"]"),
+        ("checkbox", "true"),
+        ("url", "\"https://mrlstr.org\""),
+        ("rating", "3.5"),
+        ("relation", "[\"01ARZ3NDEKTSV4RRFFQ69G5FAY\"]"),
+    ] {
+        let list =
+            ListManifest::parse(&LIST.replace("type = \"select\"", &format!("type = \"{kind}\"")))?;
+        let input = ITEM.replace("status: \"reading\"", &format!("status: {raw}"));
+        let item = ItemDocument::parse(&input, &list)?;
+        let output = item.to_markdown(&list)?;
+        assert_eq!(
+            ItemDocument::parse(&output, &list)?.to_markdown(&list)?,
+            output,
+            "{kind}"
+        );
+        let wrong = if matches!(
+            kind,
+            "number" | "rating" | "checkbox" | "multiselect" | "relation"
+        ) {
+            "\"wrong\""
+        } else {
+            "false"
+        };
+        assert!(
+            ItemDocument::parse(
+                &ITEM.replace("status: \"reading\"", &format!("status: {wrong}")),
+                &list
+            )
+            .is_err(),
+            "{kind}"
+        );
+        let mut wrong_variant = item;
+        wrong_variant.fields.insert(
+            "status".into(),
+            if kind == "text" {
+                FieldValue::Checkbox(false)
+            } else {
+                FieldValue::Text("wrong".into())
+            },
+        );
+        assert!(wrong_variant.to_markdown(&list).is_err(), "{kind}");
+        let secret = ListManifest::parse(&LIST.replace(
+            "type = \"select\"",
+            &format!("type = \"{kind}\"\nsecret = true"),
+        ))?;
+        assert!(ItemDocument::parse(&input, &secret).is_err(), "{kind}");
+        let envelope = ITEM.replace("status: \"reading\"", "status: \"age:reserved\"");
+        assert_eq!(
+            ItemDocument::parse(&envelope, &secret)?.to_markdown(&secret)?,
+            envelope,
+            "{kind}"
+        );
+    }
+    for (kind, raw) in [
+        ("date", "\"2026-02-30\""),
+        ("relation", "[\"80000000000000000000000000\"]"),
+        ("number", "1e999"),
+        ("number", "NaN"),
+        ("rating", "Infinity"),
+    ] {
+        let list =
+            ListManifest::parse(&LIST.replace("type = \"select\"", &format!("type = \"{kind}\"")))?;
+        assert!(
+            ItemDocument::parse(
+                &ITEM.replace("status: \"reading\"", &format!("status: {raw}")),
+                &list
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_values_have_canonical_decimal_and_shortest_round_trip() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(&LIST.replace("type = \"select\"", "type = \"number\""))?;
+    for (input, expected) in [
+        ("42.0", "42"),
+        ("-0.0", "0"),
+        ("1e3", "1000"),
+        ("1.2500", "1.25"),
+        ("18446744073709551615", "18446744073709551615"),
+    ] {
+        let item = ItemDocument::parse(
+            &ITEM.replace("status: \"reading\"", &format!("status: {input}")),
+            &list,
+        )?;
+        assert!(
+            item.to_markdown(&list)?
+                .contains(&format!("status: {expected}\n"))
+        );
+    }
+    let mut item = ItemDocument::parse(&ITEM.replace("status: \"reading\"", "status: 0"), &list)?;
+    let mut state = 123_456_789_u64;
+    for _ in 0..2000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let value = f64::from_bits(state);
+        if let Some(number) = Number::from_f64(value) {
+            item.fields
+                .insert("status".into(), FieldValue::Number(number));
+            let output = item.to_markdown(&list)?;
+            let parsed = ItemDocument::parse(&output, &list)?;
+            assert_eq!(parsed.to_markdown(&list)?, output, "{value}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bodies_escaping_and_optional_metadata_preserve_canonical_bytes() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(LIST)?;
+    let mut item = ItemDocument::parse(ITEM, &list)?;
+    item.title =
+        " quote\" slash\\ tab\t control\u{01} del\u{7f} line\n Unicode東京 \u{85}\u{2028}\u{2029}"
+            .into();
+    item.parent = Some(item.id);
+    item.done = None;
+    item.body = "# Notes\r\n\r\n  Markdown  \rnext\n\n\n".into();
+    let output = item.to_markdown(&list)?;
+    assert!(output.ends_with("# Notes\n\n  Markdown  \nnext\n"));
+    assert!(!output.contains("done:"));
+    assert!(!output.contains('\r'));
+    assert!(output.contains("\\u007F"));
+    assert!(output.contains("\\u2028"));
+    assert_eq!(
+        ItemDocument::parse(&output, &list)?.to_markdown(&list)?,
+        output
+    );
+    item.body.clear();
+    assert!(item.to_markdown(&list)?.ends_with("---\n"));
+    let mut context = ContextEntryDocument::parse("notes", CONTEXT)?;
+    context.body = format!("{}\n", "x".repeat(65_535));
+    context.to_markdown()?;
+    context.body = "é".repeat(32_768);
+    assert!(context.to_markdown().is_err());
+    let oversized = CONTEXT.replace(
+        "Continue with chapter four next session.",
+        &"x".repeat(65_537),
+    );
+    assert!(ContextEntryDocument::parse("notes", &oversized).is_err());
+    for input in [
+        CONTEXT.replace("updated: \"2026-12-11T09:00:00Z\"\n", ""),
+        CONTEXT.replace("author:", "unknown:"),
+        CONTEXT.replace("09:00:00Z", "09:00:00+01:00"),
+    ] {
+        assert!(ContextEntryDocument::parse("notes", &input).is_err());
+    }
     Ok(())
 }
