@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mrlstr.org/schema/item.schema.json",
+  "title": "Mr. Lister Item front matter, format v1",
+  "type": "object",
+  "required": ["id", "title", "sort", "created"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "title": { "type": "string", "minLength": 1 },
+    "done": { "type": "boolean" },
+    "sort": { "type": "string" },
+    "created": { "type": "string", "format": "date-time" },
+    "parent": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" }
+  },
+  "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
+  "additionalProperties": true
+}
