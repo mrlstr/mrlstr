@@ -15,7 +15,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
 use ulid::Ulid;
 
@@ -155,13 +155,51 @@ pub struct ListManifest {
     pub commit: Option<CommitTemplate>,
 }
 
+// Shared format boundary; only domain validation differs between manifests.
+trait Manifest: Serialize + DeserializeOwned {
+    fn validate_manifest(&self) -> Result<(), Error>;
+
+    fn read(input: &str) -> Result<crate::FormatState<Self>, Error> {
+        crate::format::read(input, Self::parse)
+    }
+
+    fn parse(input: &str) -> Result<Self, Error> {
+        let manifest: Self = toml::from_str(input)?;
+        manifest.validate_manifest()?;
+        Ok(manifest)
+    }
+
+    fn to_toml(&self) -> Result<String, Error> {
+        self.validate_manifest()?;
+        canonical(self)
+    }
+}
+
+impl Manifest for ProfileManifest {
+    fn validate_manifest(&self) -> Result<(), Error> {
+        self.validate()
+    }
+}
+
+impl Manifest for SpaceManifest {
+    fn validate_manifest(&self) -> Result<(), Error> {
+        self.validate()
+    }
+}
+
+impl Manifest for ListManifest {
+    fn validate_manifest(&self) -> Result<(), Error> {
+        self.validate()
+    }
+}
+
 impl ProfileManifest {
     /// Read a supported manifest or retain a future format as opaque read-only data.
     ///
     /// # Errors
     /// Returns TOML, validation, or unknown lower-format errors.
     pub fn read(input: &str) -> Result<crate::FormatState<Self>, Error> {
-        crate::format::read(input, Self::parse)
+        <Self as Manifest>::read(input)
     }
 
     /// Parse and validate a Profile manifest.
@@ -169,9 +207,7 @@ impl ProfileManifest {
     /// # Errors
     /// Returns syntax, format, or validation errors for invalid input.
     pub fn parse(input: &str) -> Result<Self, Error> {
-        let manifest: Self = toml::from_str(input)?;
-        manifest.validate()?;
-        Ok(manifest)
+        <Self as Manifest>::parse(input)
     }
 
     /// Validate Profile references and reserved data.
@@ -199,8 +235,7 @@ impl ProfileManifest {
     /// # Errors
     /// Returns format, validation, or TOML representation errors.
     pub fn to_toml(&self) -> Result<String, Error> {
-        self.validate()?;
-        canonical(self)
+        Manifest::to_toml(self)
     }
 
     /// Resolve Space paths, rejecting existing symlink escapes.
@@ -236,7 +271,7 @@ impl SpaceManifest {
     /// # Errors
     /// Returns TOML, validation, or unknown lower-format errors.
     pub fn read(input: &str) -> Result<crate::FormatState<Self>, Error> {
-        crate::format::read(input, Self::parse)
+        <Self as Manifest>::read(input)
     }
 
     /// Parse and validate a supported Space manifest.
@@ -245,9 +280,7 @@ impl SpaceManifest {
     /// Returns syntax, format, or validation errors. Use the Space handle to
     /// open future formats read-only without decoding their unknown schema.
     pub fn parse(input: &str) -> Result<Self, Error> {
-        let manifest: Self = toml::from_str(input)?;
-        manifest.validate()?;
-        Ok(manifest)
+        <Self as Manifest>::parse(input)
     }
 
     /// Validate this manifest before schema save.
@@ -264,8 +297,7 @@ impl SpaceManifest {
     /// # Errors
     /// Returns format, validation, or TOML representation errors.
     pub fn to_toml(&self) -> Result<String, Error> {
-        self.validate()?;
-        canonical(self)
+        Manifest::to_toml(self)
     }
 }
 
@@ -275,7 +307,7 @@ impl ListManifest {
     /// # Errors
     /// Returns TOML, validation, or unknown lower-format errors.
     pub fn read(input: &str) -> Result<crate::FormatState<Self>, Error> {
-        crate::format::read(input, Self::parse)
+        <Self as Manifest>::read(input)
     }
 
     /// Parse and validate a List manifest.
@@ -283,9 +315,7 @@ impl ListManifest {
     /// # Errors
     /// Returns syntax, format, or validation errors for invalid input.
     pub fn parse(input: &str) -> Result<Self, Error> {
-        let manifest: Self = toml::from_str(input)?;
-        manifest.validate()?;
-        Ok(manifest)
+        <Self as Manifest>::parse(input)
     }
 
     /// Validate Field keys, the Commit Template, and opaque values.
@@ -318,8 +348,7 @@ impl ListManifest {
     /// # Errors
     /// Returns format, validation, or TOML representation errors.
     pub fn to_toml(&self) -> Result<String, Error> {
-        self.validate()?;
-        canonical(self)
+        Manifest::to_toml(self)
     }
 }
 
