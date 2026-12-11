@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"
 serde_json = "1"
+jiff = "1"
 jsonschema = { version = "0.65", default-features = false }
 tempfile = "3"
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
