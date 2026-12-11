@@ -231,7 +231,8 @@ Human author name/email come from `mrlstr.toml`, defaulting at Profile creation
 to the OS username and `<user>@<hostname>` and editable in Profile settings.
 Do not put these settings in a Space's Git config. An Agent author uses its
 stable id/name and a deterministic non-credential email
-`<agent-ulid>@agents.mrlstr.local`. Core uses the initiating Actor as both
+`agent+<agent-ulid>@mrlstr.local` (for example
+`Name <agent+01JF...@mrlstr.local>`). Core uses the initiating Actor as both
 author and committer for M1 direct writes; clients cannot supply an unrelated
 committer. Human-approved Agent changes and `Approved-By` are reserved for M4,
 not implemented attribution shortcuts.
@@ -557,7 +558,7 @@ Cargo workspace membership needs no change for the schema-only pnpm package.
 ## Open items
 
 - ASCII slug fallback/device-name rules, Context key grammar, 2 MiB cap,
-  100 ms debounce, agent email, and exact SQL/signature shapes are draft
+  100 ms debounce, and exact SQL/signature shapes are draft
   elaborations where the recorded decisions do not supply exact values.
 - Checklist opt-in has no agreed format key; non-checklist `done` stays
   rejected until that key is specified. Secret writes/conversion stay blocked.
