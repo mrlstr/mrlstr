@@ -1,4 +1,4 @@
-//! Initial domain vocabulary. Validation and serialization arrive in M1.
+//! Shared domain vocabulary; manifest validation lives in `manifest`.
 
 use ulid::Ulid;
 
@@ -25,7 +25,8 @@ pub struct List {
 }
 
 /// A list's presentation kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// A sequence of checkable items.
     Checklist,
