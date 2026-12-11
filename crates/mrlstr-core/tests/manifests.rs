@@ -290,3 +290,64 @@ fn slugs_are_portable_and_choose_first_unused_collision() -> Result<(), Box<dyn 
     validate("home-2")?;
     Ok(())
 }
+
+#[test]
+fn profile_rejects_unknown_top_level_keys() {
+    let input = format!("typo = true\n{PROFILE}");
+    assert!(ProfileManifest::parse(&input).is_err());
+    assert!(ProfileManifest::read(&input).is_err());
+}
+
+#[test]
+fn space_rejects_unknown_top_level_keys() {
+    let input = format!("typo = true\n{SPACE}");
+    assert!(SpaceManifest::parse(&input).is_err());
+    assert!(SpaceManifest::read(&input).is_err());
+}
+
+#[test]
+fn list_rejects_unknown_top_level_keys() {
+    let input = format!("typo = true\n{LIST}");
+    assert!(ListManifest::parse(&input).is_err());
+    assert!(ListManifest::read(&input).is_err());
+}
+
+#[test]
+fn typed_manifest_sections_reject_unknown_keys() {
+    for input in [
+        PROFILE.replace("[author]", "[author]\ntypo = true"),
+        PROFILE.replace("[[spaces]]", "[[spaces]]\ntypo = true"),
+    ] {
+        assert!(ProfileManifest::parse(&input).is_err());
+    }
+    for input in [
+        LIST.replace("[commit]", "[commit]\ntypo = true"),
+        LIST.replace("[[fields]]", "[[fields]]\ntypo = true"),
+    ] {
+        assert!(ListManifest::parse(&input).is_err());
+    }
+}
+
+#[test]
+fn manifest_names_reject_whitespace_only_values() {
+    for blank in ["", "   ", "\t"] {
+        assert!(
+            SpaceManifest::parse(&SPACE.replace("name = \"Home\"", &format!("name = {blank:?}")))
+                .is_err()
+        );
+        assert!(
+            ListManifest::parse(&LIST.replace("name = \"Reading\"", &format!("name = {blank:?}")))
+                .is_err()
+        );
+        assert!(
+            ListManifest::parse(&LIST.replace("name = \"Status\"", &format!("name = {blank:?}")))
+                .is_err()
+        );
+        assert!(
+            ProfileManifest::parse(
+                &PROFILE.replace("name = \"Fixture\"", &format!("name = {blank:?}"))
+            )
+            .is_err()
+        );
+    }
+}

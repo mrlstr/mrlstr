@@ -63,11 +63,13 @@ pub(crate) fn read<T>(
     input: &str,
     parse: impl FnOnce(&str) -> Result<T, Error>,
 ) -> Result<FormatState<T>, Error> {
+    // Preserve unknown keys before attempting supported-schema deserialization.
+    let raw: Table = toml::from_str(input)?;
     let header: Header = toml::from_str(input)?;
     if header.format > FORMAT {
         return Ok(FormatState::ReadOnly {
             found: header.format,
-            raw: toml::from_str(input)?,
+            raw,
         });
     }
     migrate(header.format)?;

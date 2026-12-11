@@ -8,6 +8,10 @@
 //! Field options example. Opaque sections preserve TOML values (including native
 //! datetimes), not source comments, whitespace, or quote style: byte-preserving
 //! source formatting would contradict canonical serialization.
+//!
+//! Supported manifests and typed sections reject unknown keys. Opaque `templates`
+//! and `views` tables are the forward-compatibility escape hatch; future formats
+//! are retained as complete generic tables before strict deserialization.
 
 use std::{
     collections::HashSet,
@@ -26,6 +30,7 @@ pub const FORMAT: u32 = 1;
 
 /// Human Commit attribution stored only in the Profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Author {
     /// Human-readable author name.
     pub name: String,
@@ -35,6 +40,7 @@ pub struct Author {
 
 /// An ordered reference to a Space repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceReference {
     /// Human-readable Space name.
     pub name: String,
@@ -46,6 +52,7 @@ pub struct SpaceReference {
 
 /// The `mrlstr.toml` Profile manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileManifest {
     /// On-disk format version.
     pub format: u32,
@@ -64,6 +71,7 @@ pub struct ProfileManifest {
 
 /// The `_space.toml` Space manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceManifest {
     /// On-disk format version.
     pub format: u32,
@@ -106,6 +114,7 @@ pub enum FieldType {
 
 /// A List's Field definition, not an Item value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     /// Unique, non-reserved ASCII key.
     pub key: String,
@@ -127,6 +136,7 @@ pub struct Field {
 
 /// Reserved, validated Commit subject template.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitTemplate {
     /// Subject pattern; trailers are never templatable.
     pub template: String,
@@ -134,6 +144,7 @@ pub struct CommitTemplate {
 
 /// The `_list.toml` List manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListManifest {
     /// On-disk format version.
     pub format: u32,
@@ -217,6 +228,7 @@ impl ProfileManifest {
     /// non-portable slugs, and non-finite numbers.
     pub fn validate(&self) -> Result<(), Error> {
         writable_format(self.format)?;
+        nonempty(&self.author.name, "profile author name")?;
         let mut slugs = HashSet::new();
         let mut paths = HashSet::new();
         for space in &self.spaces {
@@ -253,7 +265,7 @@ impl ProfileManifest {
                     Ok(_) => {
                         candidate = candidate.canonicalize()?;
                         if !candidate.starts_with(&root) {
-                            return Err(Error::Validation("Space path escapes Profile".into()));
+                            return Err(Error::Validation("space path escapes Profile".into()));
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
@@ -289,7 +301,7 @@ impl SpaceManifest {
     /// Rejects unsupported formats and empty names.
     pub fn validate(&self) -> Result<(), Error> {
         writable_format(self.format)?;
-        nonempty(&self.name, "Space name")
+        nonempty(&self.name, "space name")
     }
 
     /// Serialize a supported Space manifest to canonical TOML.
@@ -325,11 +337,11 @@ impl ListManifest {
     /// Field keys, malformed templates, and non-finite numbers.
     pub fn validate(&self) -> Result<(), Error> {
         writable_format(self.format)?;
-        nonempty(&self.name, "List name")?;
+        nonempty(&self.name, "list name")?;
         let mut keys = HashSet::new();
         for field in &self.fields {
             validate_field_key(&field.key)?;
-            nonempty(&field.name, "Field name")?;
+            nonempty(&field.name, "field name")?;
             if !keys.insert(&field.key) {
                 return Err(Error::Validation(format!(
                     "duplicate Field key {:?}",
@@ -377,7 +389,7 @@ pub fn validate_field_key(key: &str) -> Result<(), Error> {
 pub fn validate_commit_template(template: &str) -> Result<(), Error> {
     if template.trim().is_empty() || template.contains(['\r', '\n', '\0']) {
         return Err(Error::Validation(
-            "Commit Template must be a nonempty single-line subject".into(),
+            "commit template must be a nonempty single-line subject".into(),
         ));
     }
     let mut remaining = template;
@@ -410,7 +422,7 @@ pub(crate) fn writable_format(found: u32) -> Result<(), Error> {
 }
 
 fn nonempty(value: &str, name: &str) -> Result<(), Error> {
-    if value.is_empty() {
+    if value.trim().is_empty() {
         return Err(Error::Validation(format!("{name} must not be empty")));
     }
     Ok(())
@@ -419,10 +431,10 @@ fn nonempty(value: &str, name: &str) -> Result<(), Error> {
 fn relative_path(path: &Path) -> Result<PathBuf, Error> {
     let text = path
         .to_str()
-        .ok_or_else(|| Error::Validation("Space path is not UTF-8".into()))?;
+        .ok_or_else(|| Error::Validation("space path is not UTF-8".into()))?;
     // Treat both platform separators identically, even when validating on Unix.
     if text.is_empty() || text.contains([':', '\0']) || text.starts_with(['/', '\\']) {
-        return Err(Error::Validation("Space path must be relative".into()));
+        return Err(Error::Validation("space path must be relative".into()));
     }
     let portable = PathBuf::from(text.replace('\\', "/"));
     let mut normalized = PathBuf::new();
@@ -432,17 +444,17 @@ fn relative_path(path: &Path) -> Result<PathBuf, Error> {
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(Error::Validation(
-                    "Space path must not contain traversal".into(),
+                    "space path must not contain traversal".into(),
                 ));
             }
             Component::Prefix(_) | Component::RootDir => {
-                return Err(Error::Validation("Space path must be relative".into()));
+                return Err(Error::Validation("space path must be relative".into()));
             }
         }
     }
     if normalized.as_os_str().is_empty() {
         return Err(Error::Validation(
-            "Space path must name a child repository".into(),
+            "space path must name a child repository".into(),
         ));
     }
     Ok(normalized)

@@ -35,7 +35,7 @@ impl Space {
                 .is_none_or(|workdir| workdir.canonicalize().ok().as_ref() != Some(&root))
         {
             return Err(Error::Validation(
-                "Space must be an exact SHA-256 worktree root".into(),
+                "space must be an exact SHA-256 worktree root".into(),
             ));
         }
         let state = read_state(&root)?;

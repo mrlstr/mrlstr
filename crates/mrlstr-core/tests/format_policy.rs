@@ -23,7 +23,7 @@ fn format_policy_opens_future_space_read_only_without_writing() -> Result<(), Bo
         "open/gate never creates a Commit"
     );
 
-    let future = SPACE.replace("format = 1", "format = 2");
+    let future = SPACE.replace("format = 1", "format = 2\nnew_key = { arbitrary = true }");
     fs::write(directory.path().join("_space.toml"), &future)?;
     let opened = space::Space::open(directory.path())?;
     assert!(opened.is_read_only());
