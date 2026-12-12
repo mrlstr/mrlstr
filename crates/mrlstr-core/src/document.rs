@@ -280,11 +280,7 @@ fn find_field<'a>(list: &'a ListManifest, key: &str) -> Result<&'a Field, Error>
 }
 
 fn parse_ulid(value: &str) -> Result<Ulid, Error> {
-    let id = Ulid::from_string(value).map_err(|_| invalid("invalid ULID"))?;
-    if id.to_string() != value {
-        return Err(invalid("ULID must use canonical Crockford spelling"));
-    }
-    Ok(id)
+    crate::domain::parse_canonical_ulid(value)
 }
 
 fn timestamp(value: &str) -> Result<Timestamp, Error> {

@@ -2,6 +2,23 @@
 
 use ulid::Ulid;
 
+use crate::Error;
+
+/// Parse a ULID that must equal its canonical uppercase Crockford spelling.
+///
+/// The `ulid` parser also accepts lowercase and ambiguous-letter aliases;
+/// identities in files, trailers, and paths have exactly one spelling.
+pub(crate) fn parse_canonical_ulid(value: &str) -> Result<Ulid, Error> {
+    let id = Ulid::from_string(value)
+        .map_err(|_| Error::Validation(format!("invalid ULID {value:?}")))?;
+    if id.to_string() != value {
+        return Err(Error::Validation(
+            "ULID must use canonical Crockford spelling".into(),
+        ));
+    }
+    Ok(id)
+}
+
 /// A collection of lists and context with an independent security boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Space {

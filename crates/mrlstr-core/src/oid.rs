@@ -25,7 +25,7 @@ impl Oid {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(Error::Validation(
-                "OID must be 64 lowercase hexadecimal characters".into(),
+                "oid must be 64 lowercase hexadecimal characters".into(),
             ));
         }
         Ok(Self(value.to_owned()))

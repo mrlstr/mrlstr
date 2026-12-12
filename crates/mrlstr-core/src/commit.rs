@@ -68,6 +68,7 @@ use ulid::Ulid;
 use crate::{
     Error, Oid,
     actor::{Actor, ActorId, Clock},
+    domain::parse_canonical_ulid,
     permission::{ChangeKind, Grant, PathChange},
     slug,
     space::Space,
@@ -423,16 +424,14 @@ fn parse_message(message: &str) -> Result<(String, ActorId, Batch, Op), Error> {
             _ => continue,
         };
         if slot.replace(value.to_owned()).is_some() {
-            return Err(Error::Validation(format!("duplicate {key} trailer")));
+            return Err(Error::Validation(format!("duplicate trailer {key}")));
         }
     }
-    let missing = |key: &str| Error::Validation(format!("missing {key} trailer"));
+    let missing = |key: &str| Error::Validation(format!("missing trailer {key}"));
     let actor = actor.ok_or_else(|| missing(TRAILER_ACTOR))?.parse()?;
     let batch = batch.ok_or_else(|| missing(TRAILER_BATCH))?;
-    let parsed = Ulid::from_string(&batch)
-        .ok()
-        .filter(|id| id.to_string() == batch)
-        .ok_or_else(|| Error::Validation("invalid MrLstr-Batch".into()))?;
+    let parsed = parse_canonical_ulid(&batch)
+        .map_err(|_| Error::Validation(format!("invalid trailer {TRAILER_BATCH}")))?;
     let op = op.ok_or_else(|| missing(TRAILER_OP))?.parse()?;
     Ok((subject, actor, Batch(parsed), op))
 }
@@ -735,9 +734,9 @@ pub fn validate_path(path: &str) -> Result<(), Error> {
         ["lists", list, "_list.toml"] => slug::validate(list).is_ok(),
         ["lists", list, "items", file] => {
             slug::validate(list).is_ok()
-                && file.strip_suffix(".md").is_some_and(|id| {
-                    Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id)
-                })
+                && file
+                    .strip_suffix(".md")
+                    .is_some_and(|id| parse_canonical_ulid(id).is_ok())
         }
         ["context", file] => file
             .strip_suffix(".md")

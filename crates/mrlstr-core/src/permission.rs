@@ -144,7 +144,7 @@ impl Grant {
     /// Returns [`Error::Permission`] with an empty path for an Agent: Agents
     /// only ever hold explicit Grants.
     pub fn implicit_human(space_id: Ulid, actor: ActorId) -> Result<Self, Error> {
-        if actor.kind != ActorKind::Human {
+        if actor.kind() != ActorKind::Human {
             return Err(Error::Permission {
                 path: String::new(),
                 level: RuleLevel::None,

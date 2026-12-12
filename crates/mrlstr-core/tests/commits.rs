@@ -127,7 +127,9 @@ fn commit_actor_trailers() -> TestResult {
         assert_eq!(CommitMeta::read(&fixture.space, &meta.oid)?, meta);
     }
     let identity: ActorId = format!("agent:{}", common::AGENT_ID).parse()?;
-    assert_eq!(identity.kind, ActorKind::Agent);
+    assert_eq!(identity.kind(), ActorKind::Agent);
+    assert_eq!(identity.ulid().to_string(), common::AGENT_ID);
+    assert_eq!(ActorId::new(ActorKind::Agent, identity.ulid()), identity);
     for bad in [
         "robot:01JF0000000000000000000AGT",
         "agent:01jf0000000000000000000agt",

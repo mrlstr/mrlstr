@@ -9,7 +9,7 @@ use std::{fmt, str::FromStr};
 use git2::{Signature, Time};
 use ulid::Ulid;
 
-use crate::{Error, ProfileManifest, manifest};
+use crate::{Error, ProfileManifest, domain::parse_canonical_ulid, manifest};
 
 /// The person or Agent responsible for a logical change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,15 +60,46 @@ impl fmt::Display for ActorKind {
 /// An Actor's stable identity: `human:<profile-ulid>` or `agent:<agent-ulid>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ActorId {
+    kind: ActorKind,
+    ulid: Ulid,
+}
+
+impl ActorId {
+    /// An identity from its parts; every kind and ULID pair is valid.
+    pub const fn new(kind: ActorKind, ulid: Ulid) -> Self {
+        Self { kind, ulid }
+    }
+
+    /// Parse the canonical `human:<ulid>` or `agent:<ulid>` spelling.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] for an unknown kind or a non-canonical ULID.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        let invalid = || Error::Validation("invalid actor identity".into());
+        let (kind, id) = value.split_once(':').ok_or_else(invalid)?;
+        let kind = match kind {
+            "human" => ActorKind::Human,
+            "agent" => ActorKind::Agent,
+            _ => return Err(invalid()),
+        };
+        let ulid = parse_canonical_ulid(id).map_err(|_| invalid())?;
+        Ok(Self::new(kind, ulid))
+    }
+
     /// Human or Agent.
-    pub kind: ActorKind,
+    pub const fn kind(self) -> ActorKind {
+        self.kind
+    }
+
     /// Profile ULID for a human, Agent ULID for an Agent.
-    pub id: Ulid,
+    pub const fn ulid(self) -> Ulid {
+        self.ulid
+    }
 }
 
 impl fmt::Display for ActorId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.kind, self.id)
+        write!(formatter, "{}:{}", self.kind, self.ulid)
     }
 }
 
@@ -76,19 +107,7 @@ impl FromStr for ActorId {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self, Error> {
-        let invalid = || Error::Validation("invalid Actor identity".into());
-        let (kind, id) = value.split_once(':').ok_or_else(invalid)?;
-        let kind = match kind {
-            "human" => ActorKind::Human,
-            "agent" => ActorKind::Agent,
-            _ => return Err(invalid()),
-        };
-        let parsed = Ulid::from_string(id).map_err(|_| invalid())?;
-        // The ulid parser also accepts lowercase aliases; identities are canonical.
-        if parsed.to_string() != id {
-            return Err(invalid());
-        }
-        Ok(Self { kind, id: parsed })
+        Self::parse(value)
     }
 }
 
@@ -120,14 +139,8 @@ impl Actor {
     /// The stable trailer identity.
     pub const fn identity(&self) -> ActorId {
         match self {
-            Self::Human { profile_id, .. } => ActorId {
-                kind: ActorKind::Human,
-                id: *profile_id,
-            },
-            Self::Agent { id, .. } => ActorId {
-                kind: ActorKind::Agent,
-                id: *id,
-            },
+            Self::Human { profile_id, .. } => ActorId::new(ActorKind::Human, *profile_id),
+            Self::Agent { id, .. } => ActorId::new(ActorKind::Agent, *id),
         }
     }
 
@@ -154,8 +167,8 @@ impl Actor {
     pub fn signature(&self, clock: Clock) -> Result<Signature<'static>, Error> {
         let name = self.name();
         let email = self.email();
-        signature_part(name, "Actor name")?;
-        signature_part(&email, "Actor email")?;
+        signature_part(name, "actor name")?;
+        signature_part(&email, "actor email")?;
         Ok(match clock {
             Clock::System => Signature::now(name, &email)?,
             Clock::Fixed {
