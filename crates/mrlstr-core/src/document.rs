@@ -228,14 +228,9 @@ impl ContextEntryDocument {
     pub fn validate(&self) -> Result<(), Error> {
         // Slugs and Context keys have exactly the same grammar/device exclusion.
         slug::validate(&self.key)?;
-        let (actor, id) = self
-            .author
-            .split_once(':')
-            .ok_or_else(|| invalid("author must be an Actor identity"))?;
-        if !matches!(actor, "human" | "agent") {
-            return Err(invalid("author must be a human or agent Actor identity"));
-        }
-        parse_ulid(id)?;
+        self.author
+            .parse::<crate::ActorId>()
+            .map_err(|_| invalid("author must be a human or agent Actor identity"))?;
         let updated = timestamp(&self.updated)?;
         if let Some(expires) = &self.expires {
             let expires = timestamp(expires)?;
@@ -285,11 +280,7 @@ fn find_field<'a>(list: &'a ListManifest, key: &str) -> Result<&'a Field, Error>
 }
 
 fn parse_ulid(value: &str) -> Result<Ulid, Error> {
-    let id = Ulid::from_string(value).map_err(|_| invalid("invalid ULID"))?;
-    if id.to_string() != value {
-        return Err(invalid("ULID must use canonical Crockford spelling"));
-    }
-    Ok(id)
+    crate::domain::parse_canonical_ulid(value)
 }
 
 fn timestamp(value: &str) -> Result<Timestamp, Error> {

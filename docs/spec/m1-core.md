@@ -89,11 +89,14 @@ id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 name = "Home"
 ```
 
-The ULID is the stable Space identity, independent of its slug.
+The ULID is the stable Space identity, independent of its slug, and is immutable: core rejects a write that changes it, and a Space handle whose manifest `id` changed since open must be reopened.
 Cloning a Space as a template assigns the clone a new `id`; Lists and Items keep theirs.
 `confirm_deletes`
 requires human confirmation for Agent deletions, including history operations
 that delete content; it does not elevate a Grant or implement Proposals.
+An Agent request whose actual diff deletes a path (a removed Context Entry
+counts; a rename does not) fails with `ConfirmationRequired { paths }` before
+any object is written unless the request carries `deletes_confirmed`.
 
 ### `_list.toml`
 
@@ -242,7 +245,7 @@ not implemented attribution shortcuts.
 ### Commit messages and Commit Templates
 
 ```text
-{op}: {count} {kind} in {list}
+{op}: {count} {object} in {list}
 
 MrLstr-Actor: human:<profile-ulid> | agent:<agent-ulid>
 MrLstr-Batch: <batch-ulid>
@@ -252,8 +255,10 @@ MrLstr-Op: <op>
 The Actor trailer has exactly one identity (the `|` above denotes alternatives).
 Every core Commit, including initial creation and migration, has all three
 trailers. `Approved-By` is reserved for later approval and omitted in M1.
-For non-List operations use the Space name as `{list}` and the operation's
-object category as `{kind}`; `{count}` counts changed logical objects.
+Default subject: `{op}: {count} {object} in {list}` where `{object}` is the
+singular/plural object category; in Commit Templates `{kind}` is the List Kind
+for List operations and the object category otherwise. For non-List operations
+use the Space name as `{list}`; `{count}` counts changed logical objects.
 
 M1 `MrLstr-Op` vocabulary:
 `init_space`, `create_list`, `update_list_schema`, `rename_list`, `delete_list`,
@@ -262,9 +267,12 @@ M1 `MrLstr-Op` vocabulary:
 
 A List's Commit Template overrides only the subject. Placeholders are `{op}`,
 `{count}`, `{kind}`, `{list}`, `{title}`; they mean operation code, changed Item
-count, List Kind, List name, and sole Item title respectively. For more than one
+count, List Kind (object category for non-List operations), List name, and sole
+Item title respectively. For more than one
 Item `{title}` is empty. On schema save reject unknown placeholders, malformed
-braces, empty subjects, and CR/LF/NUL; values cannot inject a newline.
+braces, empty subjects, and every character a subject may not contain (C0/C1
+controls including tab and U+0085, U+2028, U+2029, U+FEFF), so a saved template
+never fails at render time; values cannot inject a newline.
 Trailers are never templatable. Mixed-List/history operations use the default
 subject. M1 validates and preserves the reservation; applying custom subjects
 may be enabled without a format change, but is not a milestone gate.
@@ -305,8 +313,8 @@ in the diagnostic. Unlike path restore, inverses can conflict with later edits.
 ### Dirty-worktree rule
 
 Every write requires a clean tracked worktree and Git index, with no untracked
-files inside managed paths. Otherwise return `DirtyWorktree` before staging
-anything. Core stages only the prepared tree diff, checks it, publishes the
+files inside managed paths (compared ASCII-case-insensitively, so `Lists/`
+counts). Otherwise return `DirtyWorktree` before staging anything. Core stages only the prepared tree diff, checks it, publishes the
 Commit, and updates the index; it never sweeps unrelated external edits into
 a Commit. Read/rebuild operations remain available while dirty. Reject no-op
 writes rather than creating empty Commits.
@@ -317,12 +325,18 @@ An Actor is a human Profile identity or named Agent identity, never an auth
 token. Every public operation takes an Actor; reads require Read and writes
 are checked inside core, not in MCP or desktop.
 
-Per ADR 0004 a Grant is scoped to a Space repository and has ordered
-`(pathspec, level)` rules. Gitignore-style globs match repository-relative
-paths, last match wins, and unmatched paths are denied. The repository handle
+Per ADR 0004 a Grant is scoped to a Space repository and one Actor and has
+ordered `(pathspec, level)` rules. Gitignore-style globs match repository-relative
+paths and, as in gitignore, every ancestor directory of a path, so a rule on a
+directory governs everything below it; last match wins, and unmatched paths are
+denied. Brace, character-class, and negation patterns are rejected. The repository handle
 is the first boundary; checking every added, modified, and deleted path in the
 actual candidate tree diff is the second. Renames check both old and new paths.
 Do not trust caller-declared touched paths or allow traversal/symlink bypasses.
+Core also checks the paths a request implies before writing any object, so a
+denied request leaves the object database unchanged; the actual-diff check
+remains authoritative. One file change carries at most 1 MiB.
+One Commit request carries at most 16 MiB in total.
 
 Default rules in order:
 
@@ -482,19 +496,26 @@ pub fn rebuild(profile: &Profile, actor: &Actor) -> Result<()>;
 pub(crate) fn query(index: &Index, sql: &str, params: &[SqlValue], actor: &Actor) -> Result<Vec<IndexRow>>;
 
 pub enum Error {
-    Permission,
+    Permission { path: String, level: RuleLevel },
     Conflict { items: Vec<Ulid> },
     Format { found: u32, supported: u32 },
     DirtyWorktree,
     NotFound,
     Validation,
+    ConfirmationRequired { paths: Vec<String> },
+    Published { oid: Oid, batch: Batch, source: Box<Error> },
 }
 ```
 
+`Permission` names the first denied path of the actual tree diff and the
+`RuleLevel` (`none`, `read`, `propose`, `write`) the Grant gives it, so a
+later Proposal flow can distinguish Propose from None.
 Internal raw query is read-only, parameterized, and never exposed to clients;
-the Actor's visible Spaces constrain results. Storage diagnostics and published
-Commit recovery details accompany errors; this enum is the requested domain
-shape, not a decision to hide I/O failures.
+the Actor's visible Spaces constrain results. Storage diagnostics accompany
+errors; this enum is the requested domain shape, not a decision to hide I/O
+failures. `Published` means the Commit `oid` is published and HEAD points at
+it but the worktree or index update failed (`source`); the dirty-worktree rule
+blocks the next write until the worktree is reconciled with HEAD.
 
 ## Tests and gates
 

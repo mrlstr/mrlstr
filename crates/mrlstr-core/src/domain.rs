@@ -2,6 +2,23 @@
 
 use ulid::Ulid;
 
+use crate::Error;
+
+/// Parse a ULID that must equal its canonical uppercase Crockford spelling.
+///
+/// The `ulid` parser also accepts lowercase and ambiguous-letter aliases;
+/// identities in files, trailers, and paths have exactly one spelling.
+pub(crate) fn parse_canonical_ulid(value: &str) -> Result<Ulid, Error> {
+    let id = Ulid::from_string(value)
+        .map_err(|_| Error::Validation(format!("invalid ULID {value:?}")))?;
+    if id.to_string() != value {
+        return Err(Error::Validation(
+            "ULID must use canonical Crockford spelling".into(),
+        ));
+    }
+    Ok(id)
+}
+
 /// A collection of lists and context with an independent security boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Space {
@@ -53,19 +70,8 @@ pub struct Item {
     pub body: String,
 }
 
-/// An agent's permitted level of access to one space.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grant {
-    /// Paired agent identifier, not a bearer token.
-    pub agent_id: Ulid,
-    /// Space covered by this grant.
-    pub space: String,
-    /// Maximum permitted access level.
-    pub level: GrantLevel,
-}
-
-/// Access levels; enforcement is deliberately not implemented in M0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A Grant's level; `permission` turns it into pathspec rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GrantLevel {
     /// Read only the granted space.
     Read,

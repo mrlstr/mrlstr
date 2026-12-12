@@ -385,9 +385,15 @@ pub fn validate_field_key(key: &str) -> Result<(), Error> {
 /// Validate a Commit subject template without activating template rendering.
 ///
 /// # Errors
-/// Rejects blank subjects, CR/LF/NUL, malformed braces, and unknown placeholders.
+/// Rejects blank subjects, every character a rendered subject may not contain
+/// (so a saved template cannot fail at render time), malformed braces, and
+/// unknown placeholders.
 pub fn validate_commit_template(template: &str) -> Result<(), Error> {
-    if is_blank(template) || template.contains(['\r', '\n', '\0']) {
+    if is_blank(template)
+        || template
+            .chars()
+            .any(crate::subject::is_forbidden_in_subject)
+    {
         return Err(Error::Validation(
             "commit template must be a nonempty single-line subject".into(),
         ));

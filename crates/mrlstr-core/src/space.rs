@@ -1,8 +1,7 @@
 //! Repository-backed Space handle with a format-only write gate.
 //!
-//! Actual mutations, Actor checks, clean-worktree enforcement, and attributed
-//! Commits belong to later M1 tickets. `ensure_writable` is their mandatory
-//! format preflight, not an authorization decision or a mutation API.
+//! `ensure_writable` is the mandatory format preflight of
+//! [`crate::commit::Writer`], not an authorization decision or a mutation API.
 
 use std::{
     fs,
@@ -11,7 +10,7 @@ use std::{
 
 use git2::{ObjectFormat, Repository};
 
-use crate::{Error, FormatState, ListManifest, SpaceManifest};
+use crate::{Error, FORMAT, FormatState, ListManifest, SpaceManifest};
 
 /// An opened SHA-256 Space repository with immutable format state.
 #[derive(Debug)]
@@ -42,6 +41,19 @@ impl Space {
         Ok(Self { root, state })
     }
 
+    /// Canonical worktree root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Space ULID, unless the manifest is an opaque future format.
+    pub const fn id(&self) -> Option<ulid::Ulid> {
+        match &self.state {
+            FormatState::Supported(manifest) => Some(manifest.id),
+            FormatState::ReadOnly { .. } => None,
+        }
+    }
+
     /// Initial manifest state; future content is available only as opaque TOML.
     pub const fn state(&self) -> &FormatState<SpaceManifest> {
         &self.state
@@ -55,12 +67,32 @@ impl Space {
     /// Reject writes before touching files, the Git index, or history.
     ///
     /// # Errors
-    /// Returns [`Error::Format`] for future manifests, including external format
-    /// changes after open. Filesystem and validation errors also prevent writes.
+    /// As [`Self::writable_manifest`].
     /// This format-only gate does not authorize the Actor or perform a write.
     pub fn ensure_writable(&self) -> Result<(), Error> {
+        self.writable_manifest().map(drop)
+    }
+
+    /// Reread `_space.toml` for a write and return it.
+    ///
+    /// # Errors
+    /// Returns [`Error::Format`] for future manifests, including external format
+    /// changes after open, and [`Error::Validation`] if the manifest `id`
+    /// differs from the one read at open: a Space `id` is immutable, and a
+    /// Grant is checked against the `id` this handle cached. Filesystem and
+    /// validation errors also prevent writes.
+    pub fn writable_manifest(&self) -> Result<SpaceManifest, Error> {
         self.state.ensure_writable()?;
-        read_state(&self.root)?.ensure_writable()
+        match read_state(&self.root)? {
+            FormatState::Supported(manifest) if self.id() == Some(manifest.id) => Ok(manifest),
+            FormatState::Supported(_) => Err(Error::Validation(
+                "space manifest id changed since open; reopen the space".into(),
+            )),
+            FormatState::ReadOnly { found, .. } => Err(Error::Format {
+                found,
+                supported: FORMAT,
+            }),
+        }
     }
 }
 
