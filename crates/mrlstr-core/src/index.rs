@@ -220,6 +220,9 @@ impl Index {
 
     /// Synchronize one Space without ever creating a Commit.
     ///
+    /// On failure the previous rows remain readable but the Space's
+    /// `meta.head_oid` is cleared, so the next synchronization rebuilds.
+    ///
     /// # Errors
     /// Returns [`Error::IndexParse`] for a managed file that cannot be
     /// projected, [`Error::Validation`] for an unsupported Space format or
@@ -255,8 +258,9 @@ impl Index {
 
     /// Reconcile after an index-agnostic Writer has published its result.
     ///
-    /// Failure leaves the previous complete projection and metadata intact.
-    /// The caller still owns `write` and its published Commit identities.
+    /// Failure leaves the previous rows readable and invalidates the Space's
+    /// metadata, so the next synchronization rebuilds. The caller still owns
+    /// `write` and its published Commit identities.
     ///
     /// # Errors
     /// As [`Self::sync_space`].
@@ -279,6 +283,25 @@ impl Index {
         on_walked: &mut impl FnMut(),
     ) -> Result<SyncReport, Error> {
         let id = space_id(space)?;
+        self.try_synchronize(space, id, force, on_walked)
+            .inspect_err(|_| {
+                // The failed transaction has rolled back, leaving rows that may
+                // be stale relative to HEAD. If even this update fails, the
+                // original error is the one worth reporting.
+                let _ = self.connection.execute(
+                    "UPDATE meta SET head_oid=NULL WHERE space_id=?1",
+                    [id.to_string()],
+                );
+            })
+    }
+
+    fn try_synchronize(
+        &mut self,
+        space: &Space,
+        id: Ulid,
+        force: bool,
+        on_walked: &mut impl FnMut(),
+    ) -> Result<SyncReport, Error> {
         let repository = Repository::open(space.root())?;
         for _ in 0..3 {
             // IMMEDIATE serializes index writers before reading their metadata.

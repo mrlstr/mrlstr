@@ -5,7 +5,7 @@ use common::{Fixture, TestResult, human, human_grant, item_path, request, write}
 use mrlstr_core::{
     ContextEntryDocument, Error, Field, FieldType, FieldValue, ItemInput, Kind, ListInput,
     ListSchema, Op,
-    index::{Index, SyncMode},
+    index::{Index, LogicalSnapshot, SyncMode},
     item, list,
 };
 use ulid::Ulid;
@@ -212,7 +212,7 @@ fn secret_fields_presence_only() -> TestResult {
         index.sync_space(&fixture.space),
         Err(Error::IndexParse { .. })
     ));
-    assert_eq!(snapshot, index.logical_rows()?);
+    assert_invalidated(&snapshot, &index)?;
     assert!(!format!("{:?}", index.logical_rows()?).contains(plaintext));
     Ok(())
 }
@@ -304,7 +304,39 @@ fn failed_parse_keeps_previous_index() -> TestResult {
     assert!(
         matches!(index.sync_space(&fixture.space), Err(Error::IndexParse {path, ..}) if path == item_path("reading"))
     );
-    assert_eq!(before, index.logical_rows()?);
+    assert_invalidated(&before, &index)?;
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::UpdateItems,
+            vec![write(&item_path("reading"), common::item("Fixed"))],
+        ),
+    )?;
+    assert_eq!(index.sync_space(&fixture.space)?.mode, SyncMode::Rebuild);
+    assert_eq!(
+        index
+            .item(common::space_id(), common::ITEM_ID.parse()?)?
+            .ok_or("missing item")?
+            .title,
+        "Fixed"
+    );
+    let meta = &index.logical_rows()?.tables["meta"];
+    assert_eq!(meta[0]["head_oid"], fixture.head()?);
+    Ok(())
+}
+
+/// Rows still serve the previous projection, but no HEAD claims to match it.
+fn assert_invalidated(before: &LogicalSnapshot, index: &Index) -> TestResult {
+    let mut after = index.logical_rows()?;
+    let meta = after.tables.remove("meta").ok_or("missing meta")?;
+    let mut expected = before.clone();
+    let old_meta = expected.tables.remove("meta").ok_or("missing meta")?;
+    assert_eq!(expected, after);
+    assert_eq!(meta.len(), old_meta.len());
+    for row in meta {
+        assert!(row["head_oid"].is_null(), "{row:?}");
+    }
     Ok(())
 }
 
@@ -416,7 +448,7 @@ fn failed_list_parse_keeps_previous_index() -> TestResult {
     assert!(
         matches!(index.sync_space(&fixture.space), Err(Error::IndexParse {path, ..}) if path == "lists/reading/_list.toml")
     );
-    assert_eq!(before, index.logical_rows()?);
+    assert_invalidated(&before, &index)?;
     Ok(())
 }
 
@@ -448,7 +480,7 @@ fn rebuild_stops_after_three_head_changes() -> TestResult {
         matches!(result, Err(Error::Validation(message)) if message == "head moved during rebuild")
     );
     assert_eq!(attempts, 3);
-    assert_eq!(before, index.logical_rows()?);
+    assert_invalidated(&before, &index)?;
     Ok(())
 }
 
