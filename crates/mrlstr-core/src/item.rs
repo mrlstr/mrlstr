@@ -184,7 +184,11 @@ pub fn update(
     let list = list::get(space, list_id, actor, grant)?;
     let mut changes = vec![];
     let mut items = vec![];
+    let mut seen = HashSet::new();
     for patch in patches {
+        if !seen.insert(patch.id) {
+            return Err(Error::Validation("duplicate Item ULID in update".into()));
+        }
         let mut item = read(space, &list, patch.id)?;
         if let Some(title) = patch.title {
             item.title = title;
@@ -211,14 +215,16 @@ pub fn update(
         }
         let bytes = item.to_markdown(&list.manifest)?;
         let item = ItemDocument::parse(&bytes, &list.manifest)?;
-        changes.push(crud::write(list.item_path(item.id), bytes));
+        if bytes != crud::read(space.root(), &list.item_path(item.id))? {
+            changes.push(crud::write(list.item_path(item.id), bytes));
+        }
         items.push(item);
     }
     crud::commit(
         space,
         actor,
         grant,
-        &SubjectContext::new(Op::UpdateItems, items.len(), &list.manifest.name),
+        &SubjectContext::new(Op::UpdateItems, changes.len(), &list.manifest.name),
         changes,
         items,
     )
@@ -290,6 +296,8 @@ pub fn move_to(
     let target_grant = find_grant(to.space_id)?;
     let source = space::open(profile, from.space_id, actor)?;
     let target = space::open(profile, to.space_id, actor)?;
+    source.ensure_writable()?;
+    target.ensure_writable()?;
     let source_list = list::get(&source, from.list_id, actor, source_grant)?;
     let target_list = list::get(&target, to.list_id, actor, target_grant)?;
     let mut seen = HashSet::new();

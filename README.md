@@ -13,11 +13,14 @@ M0 foundation plus M1 manifests and documents: validated Profile/Space/List TOML
 Item and Context Entry Markdown, canonical serialization, portable slugs, and a
 repository-backed forward-format write gate, plus attributed SHA-256 Commits
 with Actor/Batch/Op trailers, the dirty-worktree rule, and the ADR 0004
-tree-diff permission check. Secret envelopes are reserved only;
+tree-diff permission check. Profile/Space creation, List/Field/Item CRUD,
+fractional ordering, and same- or cross-Space moves use that write seam.
+Secret envelopes are reserved only;
 encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
-No List/Item CRUD API, authentication, pairing, sync, or production agent access yet.
+No index projection, history operations, authentication, pairing, sync, or
+production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
 
@@ -26,7 +29,9 @@ to the desktop's loopback HTTP endpoint is reserved for M3.
 - `crates/mrlstr-core`: domain, manifests, Item/Context Entry documents, slugs,
   format policy, Space handle, repository, Actors, pathspec Grants, the
   attributed commit seam (`commit`), Commit subjects, SHA-256 OIDs, index
-  foundation, profile paths (MIT).
+  foundation, Profile persistence (`profile`), Space creation/discovery (`space`),
+  List/Field CRUD (`list`), Item CRUD and moves (`item`), fractional ordering
+  (`fractional`), and profile paths (MIT).
 - `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP scaffold (MIT).
 - `crates/mrlstr-sync`: future Backups and Devices (FSL-1.1-MIT).
 - `apps/desktop`: desktop shell (FSL-1.1-MIT).

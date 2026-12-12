@@ -103,7 +103,14 @@ pub fn open(
     profile.manifest().validate_paths(&profile.paths().data)?;
     for reference in &profile.manifest().spaces {
         let space = Space::open(&profile.paths().data.join(&reference.path))?;
-        if space.id() == Some(id) {
+        let matches_future_id = match space.state() {
+            FormatState::ReadOnly { raw, .. } => raw
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|value| value == id.to_string()),
+            FormatState::Supported(_) => false,
+        };
+        if space.id() == Some(id) || matches_future_id {
             return Ok(space);
         }
     }
@@ -122,10 +129,8 @@ pub fn list(
         .iter()
         .map(|reference| {
             let space = Space::open(&profile.paths().data.join(&reference.path))?;
-            let id = space.id().ok_or(Error::Format {
-                found: FORMAT + 1,
-                supported: FORMAT,
-            })?;
+            space.state().ensure_writable()?;
+            let id = space.id().ok_or(Error::NotFound)?;
             Ok(SpaceSummary {
                 id,
                 name: reference.name.clone(),

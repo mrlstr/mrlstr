@@ -15,6 +15,12 @@ pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(
             level: RuleLevel::None,
         });
     }
+    let manifest = crate::SpaceManifest::parse(&read(space.root(), "_space.toml")?)?;
+    if space.id() != Some(manifest.id) {
+        return Err(Error::Validation(
+            "space manifest id changed since open; reopen the space".into(),
+        ));
+    }
     Ok(())
 }
 

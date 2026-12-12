@@ -1,8 +1,8 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
-//! Manifest validation, format policy, and the attributed commit seam with its
-//! tree-diff permission check are implemented; List/Item CRUD, the index, and
-//! history operations remain later M1 tickets.
+//! Profiles, Spaces, List/Field/Item CRUD, and moves use attributed Commits
+//! with tree-diff permission checks. Index projection, history operations,
+//! and the Context Entry API remain later M1 tickets.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +43,5 @@ pub use manifest::{
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
 pub use profile::Profile;
-pub use space::Space;
-pub use space::{SpaceInput, SpaceSummary};
+pub use space::{Space, SpaceInput, SpaceSummary};
 pub use subject::{SubjectContext, render_subject};

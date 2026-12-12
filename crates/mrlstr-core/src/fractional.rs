@@ -31,6 +31,12 @@ pub fn between(before: Option<&str>, after: Option<&str>) -> Result<String, Erro
         if upper == Some(b"".as_slice()) {
             return Err(Error::Validation("no fractional key between bounds".into()));
         }
+        if lower.is_empty()
+            && upper.is_some_and(|key| key.len() > 1 && key.iter().all(|byte| *byte == b'0'))
+        {
+            result.push('0');
+            return Ok(result);
+        }
         let low = lower
             .first()
             .and_then(|b| DIGITS.iter().position(|d| d == b))
@@ -103,6 +109,14 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn prefix_bounds_use_a_shorter_upper_prefix_when_available() -> Result<(), Error> {
+        assert_eq!(between(Some("a"), Some("a00"))?, "a0");
+        assert_eq!(between(None, Some("00"))?, "0");
+        assert!(between(Some("a0"), Some("a00")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn repeated_midpoints_stay_between_bounds() -> Result<(), Error> {
         let mut upper = "a1".to_owned();

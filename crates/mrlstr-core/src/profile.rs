@@ -24,7 +24,11 @@ impl Profile {
 
     pub(crate) fn save(&mut self, manifest: ProfileManifest) -> Result<(), Error> {
         manifest.validate_paths(&self.paths.data)?;
-        atomic_write(&self.paths.data.join("mrlstr.toml"), &manifest.to_toml()?)?;
+        atomic_write(
+            &self.paths.data.join("mrlstr.toml"),
+            &manifest.to_toml()?,
+            true,
+        )?;
         self.manifest = manifest;
         Ok(())
     }
@@ -46,7 +50,7 @@ pub fn create(path: &Path, author: Author) -> Result<Profile, Error> {
     if target.try_exists()? {
         return Err(Error::Validation("profile already exists".into()));
     }
-    atomic_write(&target, &bytes)?;
+    atomic_write(&target, &bytes, false)?;
     open(path, &Actor::human(&manifest))
 }
 
@@ -65,32 +69,31 @@ pub fn open(path: &Path, _actor: &Actor) -> Result<Profile, Error> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .ok_or_else(|| Error::Validation("home directory is unavailable".into()))?;
-    let state = PathBuf::from(home)
-        .join(".mrlstr")
-        .join(manifest.id.to_string());
+    let name = data
+        .file_name()
+        .ok_or_else(|| Error::Validation("profile directory needs a name".into()))?;
+    let state = PathBuf::from(home).join(".mrlstr").join(name);
     Ok(Profile {
         manifest,
         paths: ProfilePaths { data, state },
     })
 }
 
-fn atomic_write(path: &Path, value: &str) -> Result<(), Error> {
+fn atomic_write(path: &Path, value: &str, replace: bool) -> Result<(), Error> {
     use std::io::Write as _;
-    let temporary = path.with_extension(format!("{}.tmp", ulid::Ulid::generate()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(value.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    Ok(result?)
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Validation("profile manifest needs a parent".into()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(value.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    let result = if replace {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    };
+    result.map_err(|error| Error::Io(error.error))?;
+    Ok(())
 }
 
 /// Paths belonging to exactly one selected profile.
