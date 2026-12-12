@@ -91,6 +91,8 @@ fn strict_subset_rejects_ambiguous_yaml() -> Result<(), Box<dyn Error>> {
         "|",
         ">",
         "{nested: true}",
+        "{\"nested\": true}",
+        "\"first\nsecond\"",
         "null",
         "[[]]",
         "[true]",
@@ -118,6 +120,14 @@ fn strict_subset_rejects_ambiguous_yaml() -> Result<(), Box<dyn Error>> {
         .is_err()
     );
     assert!(ItemDocument::parse(&ITEM.replace("status:", " status:"), &list).is_err());
+    for separator in ["", "\u{a0}"] {
+        let input = ITEM.replace("title: ", &format!("title:{separator}"));
+        assert!(matches!(
+            ItemDocument::parse(&input, &list),
+            Err(mrlstr_core::Error::Validation(_))
+        ));
+    }
+    ItemDocument::parse(&ITEM.replace("title: ", "title:\t \t"), &list)?;
     Ok(())
 }
 
@@ -293,9 +303,9 @@ fn all_field_types_round_trip_and_reject_wrong_shapes() -> Result<(), Box<dyn Er
 fn numeric_values_have_canonical_decimal_and_shortest_round_trip() -> Result<(), Box<dyn Error>> {
     let list = ListManifest::parse(&LIST.replace("type = \"select\"", "type = \"number\""))?;
     for (input, expected) in [
-        ("42.0", "42"),
-        ("-0.0", "0"),
-        ("1e3", "1000"),
+        ("42.0", "42.0"),
+        ("-0.0", "-0.0"),
+        ("1e3", "1000.0"),
         ("1.2500", "1.25"),
         ("18446744073709551615", "18446744073709551615"),
     ] {
@@ -320,8 +330,63 @@ fn numeric_values_have_canonical_decimal_and_shortest_round_trip() -> Result<(),
                 .insert("status".into(), FieldValue::Number(number));
             let output = item.to_markdown(&list)?;
             let parsed = ItemDocument::parse(&output, &list)?;
+            assert_eq!(parsed.fields, item.fields, "{value}");
             assert_eq!(parsed.to_markdown(&list)?, output, "{value}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_literals_preserve_typed_values_and_reject_integer_overflow() -> Result<(), Box<dyn Error>>
+{
+    let list = ListManifest::parse(&LIST.replace("type = \"select\"", "type = \"number\""))?;
+    for raw in [
+        "0",
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "18446744073709551615",
+        "0.5",
+        "1e18",
+        "1000000000000000128.0",
+        "1e-7",
+        "2.5e300",
+    ] {
+        let input = ITEM.replace("status: \"reading\"", &format!("status: {raw}"));
+        let item = ItemDocument::parse(&input, &list)?;
+        let output = item.to_markdown(&list)?;
+        let parsed = ItemDocument::parse(&output, &list)?;
+        assert_eq!(parsed, item, "{raw}: {output}");
+        let FieldValue::Number(number) = &item.fields["status"] else {
+            return Err("expected number".into());
+        };
+        assert_eq!(number.is_f64(), raw.contains(['.', 'e', 'E']), "{raw}");
+        if number.is_f64() {
+            assert_eq!(number.as_f64(), Some(raw.parse::<f64>()?), "{raw}");
+        }
+    }
+    for raw in ["18446744073709551617", "-9223372036854775809"] {
+        let input = ITEM.replace("status: \"reading\"", &format!("status: {raw}"));
+        assert!(
+            matches!(ItemDocument::parse(&input, &list), Err(mrlstr_core::Error::Validation(message)) if message == "number is outside the supported integer range")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn yaml_forbidden_characters_are_escaped_and_round_trip() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(LIST)?;
+    let mut item = ItemDocument::parse(ITEM, &list)?;
+    for character in [
+        '\u{0}', '\u{1f}', '\u{7f}', '\u{85}', '\u{9f}', '\u{2028}', '\u{2029}', '\u{fffe}',
+        '\u{ffff}',
+    ] {
+        item.title = format!("Title {character}");
+        let output = item.to_markdown(&list)?;
+        assert!(output.contains(&format!("\\u{:04X}", u32::from(character))));
+        assert_eq!(ItemDocument::parse(&output, &list)?, item);
     }
     Ok(())
 }

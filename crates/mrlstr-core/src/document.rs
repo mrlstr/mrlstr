@@ -8,6 +8,9 @@
 //! leading UTF-8 BOM are accepted. Emission sorts ASCII keys, quotes all strings,
 //! preserves array order, normalizes body line endings, and ends in one LF.
 //! General YAML and source formatting preservation are intentionally unsupported.
+//! Numbers are signed i64 integers, unsigned u64 integers, or finite f64 floats.
+//! A decimal point or exponent identifies a float; emission retains that marker
+//! and uses the shortest representation that recovers the same f64 value.
 //!
 //! These are format documents, not CRUD operations or permission checks.
 
@@ -491,8 +494,17 @@ fn parse_front_matter(input: &str) -> Result<(BTreeMap<String, Value>, String), 
         {
             return Err(invalid("front matter keys must be bare ASCII Field keys"));
         }
-        let value: Value = serde_json::from_str(raw.trim())
-            .map_err(|_| invalid("invalid front matter subset value"))?;
+        if !raw.starts_with([' ', '\t']) {
+            return Err(invalid(
+                "front matter colon must be followed by an ASCII space or tab",
+            ));
+        }
+        let raw = raw.trim_matches([' ', '\t']);
+        let mut value: Value =
+            serde_json::from_str(raw).map_err(|_| invalid("invalid front matter subset value"))?;
+        if value.is_number() {
+            value = Value::Number(parse_number(raw)?);
+        }
         if !matches!(&value, Value::String(_) | Value::Bool(_) | Value::Number(_))
             && !matches!(&value, Value::Array(array) if array.iter().all(Value::is_string))
         {
@@ -505,6 +517,37 @@ fn parse_front_matter(input: &str) -> Result<(BTreeMap<String, Value>, String), 
         }
     }
     Err(invalid("missing closing front matter delimiter"))
+}
+
+enum NumberLiteral {
+    Integer(i64),
+    Unsigned(u64),
+    Float(f64),
+}
+
+fn parse_number(raw: &str) -> Result<Number, Error> {
+    // JSON checks the grammar, but its integer overflow fallback and default
+    // float conversion are not the file format's exact numeric model.
+    let literal = if raw.contains(['.', 'e', 'E']) {
+        NumberLiteral::Float(
+            raw.parse()
+                .map_err(|_| invalid("invalid floating-point number"))?,
+        )
+    } else if let Ok(value) = raw.parse::<i64>() {
+        NumberLiteral::Integer(value)
+    } else {
+        NumberLiteral::Unsigned(
+            raw.parse()
+                .map_err(|_| invalid("number is outside the supported integer range"))?,
+        )
+    };
+    match literal {
+        NumberLiteral::Integer(value) => Ok(value.into()),
+        NumberLiteral::Unsigned(value) => Ok(value.into()),
+        NumberLiteral::Float(value) => {
+            Number::from_f64(value).ok_or_else(|| invalid("number must be finite"))
+        }
+    }
 }
 
 fn emit(values: &BTreeMap<String, Value>, body: &str) -> String {
@@ -526,14 +569,13 @@ fn emit_value(output: &mut String, value: &Value) {
         Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
         Value::Number(value) => {
             if value.is_f64() {
-                // Display is shortest round-trip decimal, with no redundant .0.
                 let number = value
                     .as_f64()
                     .expect("Number marked f64 contains a finite f64");
-                if number == 0.0 {
-                    output.push('0');
-                } else {
-                    write!(output, "{number}").expect("writing to String cannot fail");
+                let spelling = format!("{number:?}");
+                output.push_str(&spelling);
+                if !spelling.contains(['.', 'e', 'E']) {
+                    output.push_str(".0");
                 }
             } else {
                 write!(output, "{value}").expect("writing to String cannot fail");
@@ -566,7 +608,12 @@ fn quoted(output: &mut String, value: &str) {
             '\t' => output.push_str("\\t"),
             '\u{08}' => output.push_str("\\b"),
             '\u{0c}' => output.push_str("\\f"),
-            '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => {
+            '\u{00}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {
                 write!(output, "\\u{:04X}", u32::from(character))
                     .expect("writing to String cannot fail");
             }
