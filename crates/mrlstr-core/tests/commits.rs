@@ -835,3 +835,39 @@ fn rewriting_an_executable_file_normalises_its_mode() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn writer_rejects_stale_head() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let before = fixture.head()?;
+    let racer = std::cell::RefCell::new(None);
+    let hook = || {
+        let result = fixture.writer().commit(
+            &human(),
+            &human_grant(),
+            &request(
+                Op::CreateList,
+                vec![write("lists/reading/_list.toml", LIST_TOML)],
+            ),
+        );
+        *racer.borrow_mut() = Some(result);
+    };
+    let stale = fixture.writer().with_before_publish(&hook).commit(
+        &human(),
+        &human_grant(),
+        &request(Op::AddItems, vec![write(&item_path("other"), item("Lost"))]),
+    );
+    let winner = racer
+        .into_inner()
+        .expect("hook ran before publication")?
+        .commits
+        .remove(0);
+    let Err(Error::HeadMoved { expected, actual }) = stale else {
+        panic!("expected HeadMoved, got {stale:?}");
+    };
+    assert_eq!(expected.map(|oid| oid.to_string()), Some(before));
+    assert_eq!(actual, Some(winner.clone()));
+    assert_eq!(fixture.head()?, winner.as_str());
+    assert!(!fixture.root().join(item_path("other")).exists());
+    fixture.assert_clean()
+}

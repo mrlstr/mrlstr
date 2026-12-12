@@ -23,6 +23,7 @@ No index projection, history operations, authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
+Core Context Entries support shared Read, persisted TTL, and bounded writes.
 
 ## Layout and profiles
 
@@ -38,6 +39,7 @@ to the desktop's loopback HTTP endpoint is reserved for M3.
 - `docs/adr`: architectural decisions.
 - Profile data: `~/MrLister/<profile>/`; private state: `~/.mrlstr/<profile>/`.
   The profile manifest is not a parent repository. Each space is independent.
+- `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
 
 ## Build
 

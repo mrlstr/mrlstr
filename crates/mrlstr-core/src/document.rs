@@ -452,7 +452,8 @@ fn normalize_lf(value: &str) -> String {
     value.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn canonical_body(body: &str) -> String {
+/// Normalize line endings to LF and end a non-empty body in exactly one LF.
+pub(crate) fn canonical_body(body: &str) -> String {
     let mut body = normalize_lf(body);
     body.truncate(body.trim_end_matches('\n').len());
     if !body.is_empty() {

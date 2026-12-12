@@ -48,8 +48,11 @@
 //!   confirmation rule is checked again on the actual diff: every `Deleted`
 //!   path counts, including Context Entries; renames do not.
 //! - (h) Commit: author and committer are the Actor; the message is the subject,
-//!   one blank line, and the three trailers. HEAD's branch is updated only if it
-//!   still points at the parent read in (d) (libgit2 compares the tip).
+//!   one blank line, and the three trailers. The Commit object is written
+//!   first; HEAD's branch is then moved by a compare-and-swap against the
+//!   parent read in (a2) (an unborn branch must still be unborn). A lost race
+//!   returns [`Error::HeadMoved`] and leaves HEAD, index, and worktree
+//!   untouched; a branch ref lock held by another writer is a repository error.
 //! - (i) Worktree: changed files are written or removed and the same paths are
 //!   refreshed in the repository index, so worktree and index equal HEAD. The
 //!   symlink check is repeated immediately before each write or removal, so a
@@ -71,7 +74,7 @@ use std::{
 };
 
 use git2::{
-    Delta, DiffFindOptions, Index, IndexEntry, IndexTime, ObjectFormat, Repository,
+    Delta, DiffFindOptions, ErrorCode, Index, IndexEntry, IndexTime, ObjectFormat, Repository,
     RepositoryState, Status, StatusOptions, Tree,
 };
 use ulid::Ulid;
@@ -459,10 +462,21 @@ fn parse_message(message: &str) -> Result<(String, ActorId, Batch, Op), Error> {
 }
 
 /// Publishes attributed Commits in one Space.
-#[derive(Debug)]
 pub struct Writer<'a> {
     space: &'a Space,
     clock: Clock,
+    before_publish: Option<&'a dyn Fn()>,
+}
+
+impl fmt::Debug for Writer<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Writer")
+            .field("space", &self.space)
+            .field("clock", &self.clock)
+            .field("before_publish", &self.before_publish.is_some())
+            .finish()
+    }
 }
 
 struct Preflight {
@@ -478,7 +492,17 @@ impl<'a> Writer<'a> {
         Self {
             space,
             clock: Clock::System,
+            before_publish: None,
         }
+    }
+
+    /// Run `hook` after the Commit object is written and before HEAD moves,
+    /// so tests can move HEAD underneath a prepared write.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_before_publish(mut self, hook: &'a dyn Fn()) -> Self {
+        self.before_publish = Some(hook);
+        self
     }
 
     /// Use a fixed clock for deterministic signatures.
@@ -526,7 +550,7 @@ impl<'a> Writer<'a> {
         let repository = open_repository(self.space)?;
         let parent = match repository.head() {
             Ok(head) => Some(head.peel_to_commit()?.id()),
-            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) if error.code() == ErrorCode::UnbornBranch => None,
             Err(error) => return Err(error.into()),
         };
         let head = parent
@@ -568,8 +592,10 @@ impl<'a> Writer<'a> {
     /// [`Error::Format`], [`Error::DirtyWorktree`], [`Error::Validation`],
     /// [`Error::NotFound`], [`Error::Permission`], or
     /// [`Error::ConfirmationRequired`] before publication; repository or
-    /// filesystem errors before publication; [`Error::Published`] when the
-    /// Commit is published but the worktree or index update failed.
+    /// filesystem errors before publication; [`Error::HeadMoved`] when HEAD's
+    /// branch moved after it was read, so nothing was published; and
+    /// [`Error::Published`] when the Commit is published but the worktree or
+    /// index update failed.
     pub fn commit(
         &self,
         actor: &Actor,
@@ -610,14 +636,12 @@ impl<'a> Writer<'a> {
             request.op,
         )?;
         let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
-        let oid = repository.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            &message,
-            &candidate,
-            &parents,
-        )?;
+        let oid =
+            repository.commit(None, &signature, &signature, &message, &candidate, &parents)?;
+        if let Some(hook) = self.before_publish {
+            hook();
+        }
+        move_branch(&repository, parent, oid, &request.subject)?;
 
         // (i) worktree and index follow HEAD
         let oid = Oid::from_git(oid)?;
@@ -635,6 +659,44 @@ impl<'a> Writer<'a> {
             batch: request.batch,
             commits: vec![oid],
         })
+    }
+}
+
+/// Point HEAD's branch at `new` only if it still points at `expected`.
+fn move_branch(
+    repository: &Repository,
+    expected: Option<git2::Oid>,
+    new: git2::Oid,
+    subject: &str,
+) -> Result<(), Error> {
+    let head = repository.find_reference("HEAD")?;
+    let branch = head
+        .symbolic_target()?
+        .ok_or_else(|| Error::Validation("HEAD must be on a branch".into()))?
+        .to_owned();
+    let moved = match expected {
+        Some(expected) => repository
+            .reference_matching(&branch, new, true, expected, &format!("commit: {subject}"))
+            .map(drop),
+        None => repository
+            .reference(&branch, new, false, &format!("commit (initial): {subject}"))
+            .map(drop),
+    };
+    match moved {
+        Ok(()) => Ok(()),
+        // A held ref lock stays a repository error: the tip may not have moved.
+        Err(error) if matches!(error.code(), ErrorCode::Modified | ErrorCode::Exists) => {
+            let actual = match repository.refname_to_id(&branch) {
+                Ok(id) => Some(Oid::from_git(id)?),
+                Err(error) if error.code() == ErrorCode::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            Err(Error::HeadMoved {
+                expected: expected.map(Oid::from_git).transpose()?,
+                actual,
+            })
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

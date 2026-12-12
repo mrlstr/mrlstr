@@ -266,6 +266,31 @@ impl Space {
         self.state.is_read_only()
     }
 
+    /// Take the Space-wide exclusive write lock.
+    ///
+    /// Blocks until every other holder, in this or another process, drops its
+    /// guard. Holding it across validation and publication serializes writers
+    /// that check state the Writer cannot (such as the Context Entry Space
+    /// cap); the Writer's compare-and-swap on HEAD still catches writers that
+    /// ignore the lock, such as external Git commits. The lock file
+    /// `mrlstr-write.lock` in the Git directory is created if missing and never
+    /// removed, because deleting it would let two holders lock different files.
+    ///
+    /// # Errors
+    /// Returns repository errors if the Git directory cannot be found and
+    /// filesystem errors if the lock file cannot be opened or locked.
+    pub fn lock_writes(&self) -> Result<SpaceWriteLock, Error> {
+        let git_dir = Repository::open(&self.root)?.path().to_path_buf();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(git_dir.join(WRITE_LOCK_FILE))?;
+        file.lock()?;
+        Ok(SpaceWriteLock { _file: file })
+    }
+
     /// Reject writes before touching files, the Git index, or history.
     ///
     /// # Errors
@@ -297,6 +322,14 @@ impl Space {
         }
     }
 }
+
+/// Exclusive Space write lock; released when dropped.
+#[derive(Debug)]
+pub struct SpaceWriteLock {
+    _file: fs::File,
+}
+
+const WRITE_LOCK_FILE: &str = "mrlstr-write.lock";
 
 fn read_state(root: &Path) -> Result<FormatState<SpaceManifest>, Error> {
     let input = fs::read_to_string(contained(root, &root.join("_space.toml"))?)?;
