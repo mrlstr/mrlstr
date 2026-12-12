@@ -2,3 +2,11 @@ title = "Mr. Lister secret scanning"
 
 [extend]
 useDefault = true
+
+# ULIDs (26 Crockford base-32 characters) are Item, List, and Space
+# identifiers that appear in fixtures and docs; their entropy trips
+# generic-api-key although they are never credentials.
+[[allowlists]]
+description = "ULID identifiers"
+regexTarget = "secret"
+regexes = ['''^[0-7][0-9A-HJKMNP-TV-Z]{25}$''']
