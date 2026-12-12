@@ -445,7 +445,7 @@ fn rebuild_stops_after_three_head_changes() -> TestResult {
             .expect("hook commit");
     });
     assert!(
-        matches!(result, Err(Error::Validation(message)) if message == "HEAD moved during rebuild")
+        matches!(result, Err(Error::Validation(message)) if message == "head moved during rebuild")
     );
     assert_eq!(attempts, 3);
     assert_eq!(before, index.logical_rows()?);

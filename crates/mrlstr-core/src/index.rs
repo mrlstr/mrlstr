@@ -109,6 +109,10 @@ impl Index {
     /// rebuilt before this returns, and rows of Spaces no longer registered in
     /// the Profile are removed. Dirty state is observable through
     /// [`Self::sync_space`], which rechecks files even when HEAD is unchanged.
+    ///
+    /// # Errors
+    /// Returns filesystem errors if the private state directory cannot be
+    /// created, and otherwise as [`Self::open_path`] and [`Self::reconcile`].
     pub fn open(profile: &Profile) -> Result<Self, Error> {
         std::fs::create_dir_all(&profile.paths().state)?;
         let mut index = Self::open_path(&profile.paths().state.join("index.sqlite"))?;
@@ -122,6 +126,12 @@ impl Index {
     /// transaction before any Space is synchronized, so a removed Space's slug
     /// can be reused. Each registered Space whose metadata, location, or
     /// worktree does not match is then rebuilt.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] for invalid or non-UTF-8 Space paths or an
+    /// unsupported Space format, [`Error::Format`] for an unreadable manifest,
+    /// [`Error::Index`] for SQLite failures, and otherwise as
+    /// [`Self::rebuild_space`].
     pub fn reconcile(&mut self, profile: &Profile) -> Result<(), Error> {
         profile.manifest().validate_paths(&profile.paths().data)?;
         let mut registered = Vec::with_capacity(profile.manifest().spaces.len());
@@ -175,6 +185,10 @@ impl Index {
     ///
     /// Useful for isolated clients and tests. Call [`Self::sync_space`] before
     /// reading each Space. An incompatible schema is discarded transactionally.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] if the database cannot be opened, configured,
+    /// or have its schema replaced.
     pub fn open_path(path: &Path) -> Result<Self, Error> {
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
@@ -205,11 +219,21 @@ impl Index {
     }
 
     /// Synchronize one Space without ever creating a Commit.
+    ///
+    /// # Errors
+    /// Returns [`Error::IndexParse`] for a managed file that cannot be
+    /// projected, [`Error::Validation`] for an unsupported Space format or
+    /// when HEAD moves on all three attempts, [`Error::Repository`] and
+    /// [`Error::Io`] for Git and filesystem failures, and [`Error::Index`]
+    /// for SQLite failures.
     pub fn sync_space(&mut self, space: &Space) -> Result<SyncReport, Error> {
         self.synchronize(space, false, &mut || {})
     }
 
     /// Force a full projection of one Space.
+    ///
+    /// # Errors
+    /// As [`Self::sync_space`].
     pub fn rebuild_space(&mut self, space: &Space) -> Result<SyncReport, Error> {
         self.rebuild_space_with_hook(space, || {})
     }
@@ -217,6 +241,9 @@ impl Index {
     /// Force a rebuild with a callback after walking and before validating HEAD.
     ///
     /// The callback runs on every attempt; at most three attempts are made.
+    ///
+    /// # Errors
+    /// As [`Self::sync_space`].
     #[doc(hidden)]
     pub fn rebuild_space_with_hook(
         &mut self,
@@ -230,6 +257,9 @@ impl Index {
     ///
     /// Failure leaves the previous complete projection and metadata intact.
     /// The caller still owns `write` and its published Commit identities.
+    ///
+    /// # Errors
+    /// As [`Self::sync_space`].
     pub fn after_write<T>(
         &mut self,
         space: &Space,
@@ -319,10 +349,14 @@ impl Index {
                 external_changes,
             });
         }
-        Err(Error::Validation("HEAD moved during rebuild".into()))
+        Err(Error::Validation("head moved during rebuild".into()))
     }
 
     /// Items in one Space-scoped List, ordered by sort key then Item ULID.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures and [`Error::Validation`]
+    /// for a row that does not hold a valid Item projection.
     pub fn items_in_list(&self, space: Ulid, list: Ulid) -> Result<Vec<IndexedItem>, Error> {
         self.item_rows(
             "SELECT * FROM items WHERE space_id=?1 AND list_id=?2 ORDER BY sort,id",
@@ -331,6 +365,9 @@ impl Index {
     }
 
     /// One Space-scoped Item; cloned Spaces may share Item identities.
+    ///
+    /// # Errors
+    /// As [`Self::items_in_list`].
     pub fn item(&self, space: Ulid, id: Ulid) -> Result<Option<IndexedItem>, Error> {
         Ok(self
             .item_rows(
@@ -361,7 +398,11 @@ impl Index {
                         .parse()
                         .map_err(|_| Error::Validation("invalid indexed List id".into()))?,
                     title: text("title")?.into(),
-                    done: row["done"].as_i64().map(|value| value != 0),
+                    done: row
+                        .get("done")
+                        .ok_or_else(|| Error::Validation("invalid indexed done".into()))?
+                        .as_i64()
+                        .map(|value| value != 0),
                     sort: text("sort")?.into(),
                     created: text("created")?.into(),
                     body: text("body")?.into(),
@@ -374,6 +415,9 @@ impl Index {
     }
 
     /// List rows for one Space, ordered by repository-relative path.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
     pub fn lists_in_space(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
         logical_query(
             &self.connection,
@@ -383,11 +427,17 @@ impl Index {
     }
 
     /// Indexed Space rows, ordered by identity.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
     pub fn spaces(&self) -> Result<Vec<LogicalRow>, Error> {
         logical_query(&self.connection, "SELECT * FROM spaces ORDER BY id", [])
     }
 
     /// Context Entry rows including expired entries; callers apply their clock.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
     pub fn context_entries(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
         logical_query(
             &self.connection,
@@ -400,6 +450,9 @@ impl Index {
     ///
     /// All tables are read from one snapshot, so a concurrent synchronization
     /// through another handle is seen entirely or not at all.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
     pub fn logical_rows(&self) -> Result<LogicalSnapshot, Error> {
         self.read(|connection| {
             let mut tables = BTreeMap::new();
@@ -816,7 +869,10 @@ fn project(
                 })?;
                 manifests.insert(manifest_path.clone(), manifest);
             }
-            project_item(tx, repo, source, &id, &path, &manifests[&manifest_path])?;
+            let manifest = manifests.get(&manifest_path).ok_or_else(|| {
+                Error::Validation(format!("missing List manifest {manifest_path}"))
+            })?;
+            project_item(tx, repo, source, &id, &path, manifest)?;
         }
     }
     for path in changed
@@ -846,7 +902,7 @@ fn project_space(
             .root()
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::Validation("Space directory must be UTF-8".into()))?;
+            .ok_or_else(|| Error::Validation("space directory is not UTF-8".into()))?;
         let (slug, path) =
             location.map_or((slug, slug), |(slug, path)| (slug.as_str(), path.as_str()));
         tx.execute("INSERT INTO spaces(id,name,slug,path,icon,color,confirm_deletes) VALUES (?1,?2,?3,?4,?5,?6,?7)
