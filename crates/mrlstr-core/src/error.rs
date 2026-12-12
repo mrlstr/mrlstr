@@ -85,4 +85,19 @@ pub enum Error {
     /// A value cannot be represented in TOML.
     #[error("cannot serialize manifest: {0}")]
     Serialize(#[from] toml::ser::Error),
+    /// A disposable index operation failed.
+    #[error("index operation failed: {0}")]
+    Index(#[from] rusqlite::Error),
+    /// A logical index value could not be encoded.
+    #[error("index JSON failed: {0}")]
+    IndexJson(#[from] serde_json::Error),
+    /// An authoritative file could not be projected; the previous index is intact.
+    #[error("cannot index {path}: {source}")]
+    IndexParse {
+        /// Repository-relative file that failed.
+        path: String,
+        /// Original parser or validation failure.
+        #[source]
+        source: Box<Self>,
+    },
 }

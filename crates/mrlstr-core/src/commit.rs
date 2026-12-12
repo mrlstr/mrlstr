@@ -613,7 +613,8 @@ impl<'a> Writer<'a> {
         let root = self.space.root();
 
         // (d) candidate tree
-        let candidate = candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
+        let (candidate, written) =
+            candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
         let candidate = repository.find_tree(candidate)?;
 
         // (e) actual diff
@@ -645,7 +646,7 @@ impl<'a> Writer<'a> {
 
         // (i) worktree and index follow HEAD
         let oid = Oid::from_git(oid)?;
-        update_worktree(&repository, root, &candidate, &changes).map_err(|source| {
+        update_worktree(&repository, root, &candidate, &written, &changes).map_err(|source| {
             Error::Published {
                 oid: oid.clone(),
                 batch: request.batch,
@@ -1045,16 +1046,23 @@ fn directory_listing(
     }
 }
 
-fn candidate_tree(
+/// Blob OID and committed bytes of each file a request writes, by
+/// repository-relative path.
+type WrittenBlobs<'a> = HashMap<&'a str, (git2::Oid, &'a [u8])>;
+
+fn candidate_tree<'a>(
     repository: &Repository,
     head: Option<&Tree<'_>>,
-    changes: &[FileChange],
-) -> Result<git2::Oid, Error> {
+    changes: &'a [FileChange],
+) -> Result<(git2::Oid, WrittenBlobs<'a>), Error> {
     let mut index = Index::new_ext(ObjectFormat::Sha256)?;
     if let Some(tree) = head {
         index.read_tree(tree)?;
     }
-    let mut add = |path: &str, bytes: &[u8]| -> Result<(), Error> {
+    let mut written = WrittenBlobs::with_capacity(changes.len());
+    let mut add = |path: &'a str, bytes: &'a [u8]| -> Result<(), Error> {
+        let id = repository.blob(bytes)?;
+        written.insert(path, (id, bytes));
         let entry = IndexEntry {
             ctime: IndexTime::new(0, 0),
             mtime: IndexTime::new(0, 0),
@@ -1065,7 +1073,7 @@ fn candidate_tree(
             gid: 0,
             file_size: u32::try_from(bytes.len())
                 .map_err(|_| Error::Validation("file exceeds 4 GiB".into()))?,
-            id: repository.blob(bytes)?,
+            id,
             flags: 0,
             flags_extended: 0,
             path: path.as_bytes().to_vec(),
@@ -1087,7 +1095,7 @@ fn candidate_tree(
     for path in removals {
         index.remove(Path::new(path), 0)?;
     }
-    Ok(index.write_tree_to(repository)?)
+    Ok((index.write_tree_to(repository)?, written))
 }
 
 fn tree_diff(
@@ -1134,11 +1142,13 @@ fn update_worktree(
     repository: &Repository,
     root: &Path,
     tree: &Tree<'_>,
+    written: &WrittenBlobs<'_>,
     changes: &[PathChange],
 ) -> Result<(), Error> {
     // A symlink may appear after (c); never follow one into another location.
     let recheck = |path: &str| ensure_no_symlink(root, path);
     let mut index = repository.index()?;
+    let mut directories = HashSet::new();
     for change in changes {
         if let ChangeKind::Renamed { from } = &change.kind {
             recheck(from)?;
@@ -1151,30 +1161,103 @@ fn update_worktree(
             index.remove_path(Path::new(&change.path))?;
             continue;
         }
-        let id = tree.get_path(Path::new(&change.path))?.id();
-        let blob = repository.find_blob(id)?;
+        // Full-path tree lookups reparse large subtrees on every call, and
+        // reading blobs back inflates each object, so the OIDs and bytes the
+        // candidate tree was built from are reused instead.
+        let blob;
+        let (id, bytes) = if let Some(&(id, bytes)) = written.get(change.path.as_str()) {
+            (id, bytes)
+        } else {
+            let id = tree.get_path(Path::new(&change.path))?.id();
+            blob = repository.find_blob(id)?;
+            (id, blob.content())
+        };
         let target = worktree_path(root, &change.path);
         recheck(&change.path)?;
-        if let Some(parent) = target.parent() {
+        // The recheck above still runs before every write, so a directory
+        // replaced by a symlink after it was created here is never followed.
+        if let Some(parent) = target.parent()
+            && !directories.contains(parent)
+        {
             fs::create_dir_all(parent)?;
+            directories.insert(parent.to_path_buf());
         }
         // Committed bytes are written verbatim: no smudge or EOL filters.
-        fs::write(&target, blob.content())?;
+        fs::write(&target, bytes)?;
         clear_executable(&target)?;
-        index.add_path(Path::new(&change.path))?;
-        // add_path hashes through clean filters and, without core.filemode,
-        // keeps a previous entry's 100755; the index must name the committed
-        // blob and mode or the path stays dirty against HEAD.
-        if let Some(mut entry) = index.get_path(Path::new(&change.path), 0)
-            && (entry.id != id || entry.mode != FILE_MODE)
-        {
-            entry.id = id;
-            entry.mode = FILE_MODE;
-            index.add(&entry)?;
-        }
+        // The index names the committed blob and mode directly; re-reading
+        // and re-hashing the file through add_path is unnecessary and slow.
+        index.add(&stat_entry(&target, &change.path, id)?)?;
     }
     index.write()?;
     Ok(())
+}
+
+/// An index entry for a just-written worktree file holding blob `id`.
+///
+/// Stat fields follow libgit2's own conversion so status can trust them
+/// without rehashing; a field it cannot match only costs a content check.
+fn stat_entry(target: &Path, path: &str, id: git2::Oid) -> Result<IndexEntry, Error> {
+    let metadata = fs::symlink_metadata(target)?;
+    let time = |time: std::io::Result<std::time::SystemTime>| -> IndexTime {
+        let since = time
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        // The index format stores 32-bit seconds; Git truncates the same way.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Git's index format truncates seconds to 32 bits"
+        )]
+        IndexTime::new(since.as_secs() as i32, since.subsec_nanos())
+    };
+    let (ctime, dev, ino, uid, gid) = stat_ids(&metadata);
+    Ok(IndexEntry {
+        ctime: ctime.map_or_else(|| time(metadata.created()), |ctime| time(Ok(ctime))),
+        mtime: time(metadata.modified()),
+        dev,
+        ino,
+        mode: FILE_MODE,
+        uid,
+        gid,
+        file_size: u32::try_from(metadata.len())
+            .map_err(|_| Error::Validation("file exceeds 4 GiB".into()))?,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    })
+}
+
+/// Change time, device, inode, owner, and group as libgit2 records them.
+#[cfg(unix)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the index format stores 32-bit device, inode, and owner fields"
+)]
+fn stat_ids(metadata: &fs::Metadata) -> (Option<std::time::SystemTime>, u32, u32, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = u64::try_from(metadata.ctime()).ok().map(|seconds| {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::new(
+                seconds,
+                u32::try_from(metadata.ctime_nsec()).unwrap_or_default(),
+            )
+    });
+    (
+        ctime,
+        metadata.dev() as u32,
+        metadata.ino() as u32,
+        metadata.uid(),
+        metadata.gid(),
+    )
+}
+
+/// libgit2 on Windows records creation time as ctime and no device, inode,
+/// owner, or group.
+#[cfg(not(unix))]
+const fn stat_ids(_metadata: &fs::Metadata) -> (Option<std::time::SystemTime>, u32, u32, u32, u32) {
+    (None, 0, 0, 0, 0)
 }
 
 #[cfg(unix)]
@@ -1253,14 +1336,11 @@ mod tests {
         crate::repository::init(dir.path())?;
         let repository = Repository::open(dir.path())?;
         let path = "lists/reading/items/01ARZ3NDEKTSV4RRFFQ69G5FAY.md";
-        let tree = candidate_tree(
-            &repository,
-            None,
-            &[FileChange::Write {
-                path: path.into(),
-                bytes: b"x\n".to_vec(),
-            }],
-        )?;
+        let changes = [FileChange::Write {
+            path: path.into(),
+            bytes: b"x\n".to_vec(),
+        }];
+        let (tree, written) = candidate_tree(&repository, None, &changes)?;
         let tree = repository.find_tree(tree)?;
         // Simulates a symlink created between path validation and publication.
         fs::create_dir(dir.path().join("lists"))?;
@@ -1269,6 +1349,7 @@ mod tests {
             &repository,
             dir.path(),
             &tree,
+            &written,
             &[PathChange {
                 path: path.into(),
                 kind: ChangeKind::Added,
