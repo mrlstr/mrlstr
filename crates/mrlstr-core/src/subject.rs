@@ -72,6 +72,17 @@ impl SubjectContext {
     }
 }
 
+/// The subject of a `revert` Commit: `revert: <original subject>`.
+///
+/// Line breaks and control characters in the original become spaces, so a
+/// hand-written Commit's subject cannot inject a trailer.
+///
+/// # Errors
+/// Returns [`Error::Validation`] if the sanitized subject is invalid.
+pub fn revert_subject(original: &str) -> Result<String, Error> {
+    finish(&format!("{}: {}", Op::Revert, single_line(original)))
+}
+
 /// Render a Commit Template subject.
 ///
 /// Placeholder values cannot inject line breaks: control, separator, and

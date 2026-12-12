@@ -3,7 +3,7 @@
 //! Profiles, Spaces, List/Field/Item CRUD, and moves use attributed Commits
 //! with tree-diff permission checks. Disposable index projection is available,
 //! and Context Entries provide shared memory with TTL. History operations
-//! remain later M1 tickets.
+//! (log, revert, undo Batch, restore List) publish through the same Writer.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +16,7 @@ pub mod domain;
 pub mod error;
 pub mod format;
 pub mod fractional;
+pub mod history;
 pub mod index;
 pub mod item;
 pub mod list;
@@ -37,6 +38,10 @@ pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{GrantLevel, Kind};
 pub use error::Error;
 pub use format::FormatState;
+pub use history::{
+    HistoryAuthor, HistoryEntry, HistoryOptions, HistoryQuery, UndoResult, log, restore_list,
+    revert_commit, undo_batch,
+};
 pub use index::{
     INDEX_FORMAT, Index, IndexedItem, LogicalRow, LogicalSnapshot, SyncMode, SyncReport,
 };
