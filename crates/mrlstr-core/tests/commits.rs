@@ -660,3 +660,108 @@ fn symlink_in_a_requested_path_is_rejected() -> TestResult {
     assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     Ok(())
 }
+
+/// Commit the current worktree bytes of `paths` as an external tool would,
+/// optionally recording `mode` for them.
+fn external_commit(fixture: &Fixture, paths: &[&str], mode: Option<u32>) -> TestResult {
+    let repo = fixture.repo()?;
+    let mut index = repo.index()?;
+    for path in paths {
+        index.add_path(std::path::Path::new(path))?;
+        if let Some(mode) = mode {
+            let mut entry = index
+                .get_path(std::path::Path::new(path), 0)
+                .ok_or("index entry")?;
+            entry.mode = mode;
+            index.add(&entry)?;
+        }
+    }
+    index.write()?;
+    let tree = repo.find_tree(index.write_tree()?)?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let signature = git2::Signature::now("External", "external@example.invalid")?;
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "external",
+        &tree,
+        &[&parent],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn space_id_changed_since_open_blocks_the_writer() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    fs::write(
+        fixture.root().join("_space.toml"),
+        SPACE_TOML.replace(common::SPACE_ID, "01ARZ3NDEKTSV4RRFFQ69G5FB0"),
+    )?;
+    external_commit(&fixture, &["_space.toml"], None)?;
+    fixture.assert_clean()?;
+    let before = fixture.head()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(
+        matches!(&result, Err(Error::Validation(message))
+            if message == "space manifest id changed since open; reopen the space"),
+        "{result:?}"
+    );
+    assert_eq!(fixture.head()?, before);
+    assert!(!fixture.root().join("context").exists());
+    Ok(())
+}
+
+#[test]
+fn space_manifest_rewrite_keeps_id_and_format() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let before = fixture.head()?;
+    for (bytes, expected) in [
+        (
+            SPACE_TOML.replace(common::SPACE_ID, "01ARZ3NDEKTSV4RRFFQ69G5FB0"),
+            "space manifest id is immutable",
+        ),
+        (
+            SPACE_TOML.replace("format = 1", "format = 2"),
+            "is not the supported format",
+        ),
+    ] {
+        let result = fixture.writer().commit(
+            &human(),
+            &human_grant(),
+            &request(Op::MigrateFormat, vec![write("_space.toml", bytes)]),
+        );
+        assert!(
+            matches!(&result, Err(Error::Validation(message)) if message.contains(expected)),
+            "{result:?}"
+        );
+        assert_eq!(fixture.head()?, before);
+        assert_eq!(fixture.commit_count()?, 1);
+        fixture.assert_clean()?;
+    }
+    let removed = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::MigrateFormat,
+            vec![FileChange::Delete {
+                path: "_space.toml".into(),
+            }],
+        ),
+    );
+    assert!(matches!(removed, Err(Error::Validation(_))), "{removed:?}");
+    // The same id with other edits is an ordinary manifest change.
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::MigrateFormat,
+            vec![write("_space.toml", SPACE_TOML.replace("Home", "Away"))],
+        ),
+    )?;
+    fixture.assert_clean()
+}

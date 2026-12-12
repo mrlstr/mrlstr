@@ -6,7 +6,10 @@
 //! also leaves the object database unchanged, and objects written by (d) for a
 //! request that later fails are unreachable.
 //!
-//! - (a) Format gate: a read-only Space returns [`Error::Format`].
+//! - (a) Format gate: a read-only Space returns [`Error::Format`]. The
+//!   reread `_space.toml` must keep the `id` read at open, else
+//!   [`Error::Validation`]: a Space `id` is immutable and Grants are checked
+//!   against the cached one.
 //! - (a2) Input preflight: a Grant for another Space or another Actor returns
 //!   [`Error::Permission`] with an empty path; an invalid subject or Actor
 //!   signature returns [`Error::Validation`]; a detached HEAD is rejected.
@@ -25,11 +28,15 @@
 //!   `lists/<slug>/_list.toml`, `lists/<slug>/items/<ULID>.md`, or
 //!   `context/<key>.md`; no path may repeat; deleted and renamed sources must
 //!   exist in HEAD; no path may differ only by case from a path in HEAD; no
-//!   existing worktree component may be a symlink.
+//!   existing worktree component may be a symlink. A written `_space.toml`
+//!   must parse as the supported format with the current `id`, and
+//!   `_space.toml` cannot be deleted or renamed away.
 //! - (c2) Permission pre-check: the Grant is checked against the changes the
 //!   request implies (a write of bytes identical to HEAD implies none), before
 //!   any object is written. Every path of the actual diff comes from this set,
-//!   so a denial here is one (g) would also make.
+//!   so a denial here is one (g) would also make. An Agent deletion in a Space
+//!   with `confirm_deletes = true` and no [`CommitRequest::deletes_confirmed`]
+//!   returns [`Error::ConfirmationRequired`] here too.
 //! - (d) Candidate tree: an in-memory SHA-256 index is loaded from the HEAD
 //!   tree, blobs are written from the prepared bytes, and the tree is written to
 //!   the object database. The repository's index file and worktree are not used,
@@ -37,7 +44,9 @@
 //! - (e) Actual diff: HEAD tree to candidate tree with rename detection.
 //! - (f) An empty diff returns [`Error::Validation`]; there are no empty Commits.
 //! - (g) Permission: the Grant is checked against the actual diff, never the
-//!   caller's claimed paths; this check is authoritative.
+//!   caller's claimed paths; this check is authoritative. The deletion
+//!   confirmation rule is checked again on the actual diff: every `Deleted`
+//!   path counts, including Context Entries; renames do not.
 //! - (h) Commit: author and committer are the Actor; the message is the subject,
 //!   one blank line, and the three trailers. HEAD's branch is updated only if it
 //!   still points at the parent read in (d) (libgit2 compares the tip).
@@ -66,8 +75,8 @@ use git2::{
 use ulid::Ulid;
 
 use crate::{
-    Error, Oid,
-    actor::{Actor, ActorId, Clock},
+    Error, FORMAT, FormatState, Oid, SpaceManifest,
+    actor::{Actor, ActorId, ActorKind, Clock},
     domain::parse_canonical_ulid,
     permission::{ChangeKind, Grant, PathChange},
     slug,
@@ -314,6 +323,9 @@ pub struct CommitRequest {
     pub subject: String,
     /// Prepared changes relative to HEAD.
     pub changes: Vec<FileChange>,
+    /// A human confirmed the deletions of this request; required for an Agent
+    /// deletion in a Space with `confirm_deletes = true`.
+    pub deletes_confirmed: bool,
 }
 
 impl CommitRequest {
@@ -324,7 +336,15 @@ impl CommitRequest {
             batch: Batch::new(),
             subject: subject.into(),
             changes,
+            deletes_confirmed: false,
         }
+    }
+
+    /// Record that a human confirmed this request's deletions.
+    #[must_use]
+    pub const fn with_deletes_confirmed(mut self, confirmed: bool) -> Self {
+        self.deletes_confirmed = confirmed;
+        self
     }
 
     /// Use an existing Batch, e.g. for the second Commit of a cross-Space move.
@@ -466,16 +486,17 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// [`Error::Format`], [`Error::DirtyWorktree`], [`Error::Validation`],
-    /// [`Error::NotFound`], or [`Error::Permission`] before publication;
-    /// repository or filesystem errors at any step.
+    /// [`Error::NotFound`], [`Error::Permission`], or
+    /// [`Error::ConfirmationRequired`] before publication; repository or
+    /// filesystem errors at any step.
     pub fn commit(
         &self,
         actor: &Actor,
         grant: &Grant,
         request: &CommitRequest,
     ) -> Result<WriteResult<Vec<PathChange>>, Error> {
-        // (a) format gate
-        self.space.ensure_writable()?;
+        // (a) format gate and immutable Space id
+        let manifest = self.space.writable_manifest()?;
         // (a2) Grant scope: this Space and this Actor only
         if self.space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
             return Err(Error::Permission {
@@ -504,9 +525,12 @@ impl<'a> Writer<'a> {
         // (c) path validation
         validate_changes(root, head_tree.as_ref(), &request.changes)?;
         reject_case_aliases(&repository, head_tree.as_ref(), &request.changes)?;
+        check_space_manifest(&manifest, &request.changes)?;
 
         // (c2) fail early, before any object is written
-        grant.check(&requested_changes(head_tree.as_ref(), &request.changes)?)?;
+        let requested = requested_changes(head_tree.as_ref(), &request.changes)?;
+        grant.check(&requested)?;
+        confirm_deletions(actor, &manifest, request, &requested)?;
 
         // (d) candidate tree
         let candidate = candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
@@ -520,8 +544,9 @@ impl<'a> Writer<'a> {
             return Err(Error::Validation("no changes to commit".into()));
         }
 
-        // (g) permission check on the actual diff
+        // (g) permission and deletion confirmation on the actual diff
         grant.check(&changes)?;
+        confirm_deletions(actor, &manifest, request, &changes)?;
 
         // (h) publish
         let message = format_message(
@@ -569,6 +594,64 @@ fn check_sizes(changes: &[FileChange]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// A written `_space.toml` must keep the supported format and the current
+/// `id`; the manifest itself cannot be removed.
+fn check_space_manifest(current: &SpaceManifest, changes: &[FileChange]) -> Result<(), Error> {
+    for change in changes {
+        let (written, removed) = match change {
+            FileChange::Write { path, bytes } => (Some((path, bytes)), None),
+            FileChange::Delete { path } => (None, Some(path)),
+            FileChange::Rename { from, to, bytes } => (Some((to, bytes)), Some(from)),
+        };
+        if removed.is_some_and(|path| path == SPACE_MANIFEST) {
+            return Err(Error::Validation("space manifest cannot be removed".into()));
+        }
+        let Some((_, bytes)) = written.filter(|(path, _)| *path == SPACE_MANIFEST) else {
+            continue;
+        };
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::Validation("space manifest is not UTF-8".into()))?;
+        match SpaceManifest::read(text)? {
+            FormatState::Supported(next) if next.id == current.id => {}
+            FormatState::Supported(_) => {
+                return Err(Error::Validation("space manifest id is immutable".into()));
+            }
+            FormatState::ReadOnly { found, .. } => {
+                return Err(Error::Validation(format!(
+                    "space manifest format {found} is not the supported format {FORMAT}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An Agent deletion in a Space with `confirm_deletes` needs a human
+/// confirmation. Renames are not deletions; a removed Context Entry is.
+fn confirm_deletions(
+    actor: &Actor,
+    manifest: &SpaceManifest,
+    request: &CommitRequest,
+    changes: &[PathChange],
+) -> Result<(), Error> {
+    if actor.identity().kind() != ActorKind::Agent
+        || !manifest.confirm_deletes
+        || request.deletes_confirmed
+    {
+        return Ok(());
+    }
+    let paths: Vec<String> = changes
+        .iter()
+        .filter(|change| change.kind == ChangeKind::Deleted)
+        .map(|change| change.path.clone())
+        .collect();
+    if paths.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::ConfirmationRequired { paths })
+    }
 }
 
 /// The path changes a validated request implies relative to HEAD.

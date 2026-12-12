@@ -10,7 +10,7 @@ use std::{
 
 use git2::{ObjectFormat, Repository};
 
-use crate::{Error, FormatState, ListManifest, SpaceManifest};
+use crate::{Error, FORMAT, FormatState, ListManifest, SpaceManifest};
 
 /// An opened SHA-256 Space repository with immutable format state.
 #[derive(Debug)]
@@ -67,12 +67,32 @@ impl Space {
     /// Reject writes before touching files, the Git index, or history.
     ///
     /// # Errors
-    /// Returns [`Error::Format`] for future manifests, including external format
-    /// changes after open. Filesystem and validation errors also prevent writes.
+    /// As [`Self::writable_manifest`].
     /// This format-only gate does not authorize the Actor or perform a write.
     pub fn ensure_writable(&self) -> Result<(), Error> {
+        self.writable_manifest().map(drop)
+    }
+
+    /// Reread `_space.toml` for a write and return it.
+    ///
+    /// # Errors
+    /// Returns [`Error::Format`] for future manifests, including external format
+    /// changes after open, and [`Error::Validation`] if the manifest `id`
+    /// differs from the one read at open: a Space `id` is immutable, and a
+    /// Grant is checked against the `id` this handle cached. Filesystem and
+    /// validation errors also prevent writes.
+    pub fn writable_manifest(&self) -> Result<SpaceManifest, Error> {
         self.state.ensure_writable()?;
-        read_state(&self.root)?.ensure_writable()
+        match read_state(&self.root)? {
+            FormatState::Supported(manifest) if self.id() == Some(manifest.id) => Ok(manifest),
+            FormatState::Supported(_) => Err(Error::Validation(
+                "space manifest id changed since open; reopen the space".into(),
+            )),
+            FormatState::ReadOnly { found, .. } => Err(Error::Format {
+                found,
+                supported: FORMAT,
+            }),
+        }
     }
 }
 

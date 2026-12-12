@@ -19,6 +19,13 @@ pub enum Error {
         /// Level the Grant gives this path.
         level: RuleLevel,
     },
+    /// An Agent deletion in a Space with `confirm_deletes` lacks human
+    /// confirmation; nothing was written.
+    #[error("deletion requires human confirmation")]
+    ConfirmationRequired {
+        /// Deleted repository-relative paths awaiting confirmation.
+        paths: Vec<String>,
+    },
     /// Conflicting Item identities; empty for a non-Item conflict.
     #[error("conflicting items: {items:?}")]
     Conflict {

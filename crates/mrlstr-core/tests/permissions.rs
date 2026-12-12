@@ -549,3 +549,123 @@ fn denied_requests_write_no_objects() -> TestResult {
     assert_eq!(object_count(&fixture)?, before);
     assert_untouched(&fixture, &head, 2)
 }
+
+fn delete_item() -> mrlstr_core::CommitRequest {
+    request(
+        Op::DeleteItems,
+        vec![FileChange::Delete {
+            path: item_path("reading"),
+        }],
+    )
+}
+
+#[test]
+fn agent_deletions_require_confirmation() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+    let before = object_count(&fixture)?;
+    let grant = agent_grant(GrantLevel::Write);
+    let result = fixture.writer().commit(&agent(), &grant, &delete_item());
+    match result {
+        Err(Error::ConfirmationRequired { paths }) => {
+            assert_eq!(paths, vec![item_path("reading")]);
+        }
+        other => return Err(format!("expected ConfirmationRequired, got {other:?}").into()),
+    }
+    assert_eq!(object_count(&fixture)?, before, "no object was written");
+    assert_untouched(&fixture, &head, 2)?;
+    assert!(fixture.root().join(item_path("reading")).exists());
+
+    // A Context Entry deletion counts too.
+    fixture.writer().commit(
+        &agent(),
+        &grant,
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    )?;
+    let head = fixture.head()?;
+    let context = fixture.writer().commit(
+        &agent(),
+        &grant,
+        &request(
+            Op::ContextDelete,
+            vec![FileChange::Delete {
+                path: "context/notes.md".into(),
+            }],
+        ),
+    );
+    assert!(
+        matches!(&context, Err(Error::ConfirmationRequired { paths }) if paths == &["context/notes.md"]),
+        "{context:?}"
+    );
+    assert_untouched(&fixture, &head, 3)?;
+
+    let confirmed = fixture.writer().commit(
+        &agent(),
+        &grant,
+        &delete_item().with_deletes_confirmed(true),
+    )?;
+    assert_eq!(confirmed.value[0].kind, ChangeKind::Deleted);
+    assert!(!fixture.root().join(item_path("reading")).exists());
+    fixture.assert_clean()
+}
+
+#[test]
+fn human_deletions_need_no_confirmation() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    fixture
+        .writer()
+        .commit(&human(), &human_grant(), &delete_item())?;
+    assert!(!fixture.root().join(item_path("reading")).exists());
+    fixture.assert_clean()
+}
+
+#[test]
+fn agent_deletions_without_confirm_deletes_succeed() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::MigrateFormat,
+            vec![write(
+                "_space.toml",
+                SPACE_TOML.replace("confirm_deletes = true", "confirm_deletes = false"),
+            )],
+        ),
+    )?;
+    fixture
+        .writer()
+        .commit(&agent(), &agent_grant(GrantLevel::Write), &delete_item())?;
+    assert!(!fixture.root().join(item_path("reading")).exists());
+    fixture.assert_clean()
+}
+
+#[test]
+fn agent_renames_are_not_deletions() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::CreateList,
+            vec![write(
+                "lists/archive/_list.toml",
+                LIST_TOML.replace("Reading", "Archive"),
+            )],
+        ),
+    )?;
+    let result = fixture.writer().commit(
+        &agent(),
+        &agent_grant(GrantLevel::Write),
+        &request(
+            Op::MoveItems,
+            vec![FileChange::Rename {
+                from: item_path("reading"),
+                to: item_path("archive"),
+                bytes: item("First"),
+            }],
+        ),
+    )?;
+    assert!(matches!(result.value[0].kind, ChangeKind::Renamed { .. }));
+    fixture.assert_clean()
+}

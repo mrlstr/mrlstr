@@ -89,11 +89,14 @@ id = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
 name = "Home"
 ```
 
-The ULID is the stable Space identity, independent of its slug.
+The ULID is the stable Space identity, independent of its slug, and is immutable: core rejects a write that changes it, and a Space handle whose manifest `id` changed since open must be reopened.
 Cloning a Space as a template assigns the clone a new `id`; Lists and Items keep theirs.
 `confirm_deletes`
 requires human confirmation for Agent deletions, including history operations
 that delete content; it does not elevate a Grant or implement Proposals.
+An Agent request whose actual diff deletes a path (a removed Context Entry
+counts; a rename does not) fails with `ConfirmationRequired { paths }` before
+any object is written unless the request carries `deletes_confirmed`.
 
 ### `_list.toml`
 
@@ -499,6 +502,7 @@ pub enum Error {
     DirtyWorktree,
     NotFound,
     Validation,
+    ConfirmationRequired { paths: Vec<String> },
 }
 ```
 
