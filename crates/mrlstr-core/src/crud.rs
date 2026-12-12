@@ -1,0 +1,93 @@
+//! Shared filesystem boundary for unindexed CRUD.
+use crate::{
+    Actor, CommitRequest, Error, FileChange, Grant, RuleLevel, SubjectContext, WriteResult, Writer,
+    space::Space,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
+    if space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
+        return Err(Error::Permission {
+            path: String::new(),
+            level: RuleLevel::None,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn path(root: &Path, relative: &str) -> Result<PathBuf, Error> {
+    let mut path = root.to_path_buf();
+    for component in relative.split('/') {
+        if matches!(component, "" | "." | "..") || component.contains(['\\', ':', '\0']) {
+            return Err(Error::Validation("invalid CRUD path".into()));
+        }
+        path.push(component);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::Validation(
+                    "CRUD path passes through a symlink".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn entries(root: &Path, relative: &str) -> Result<Vec<String>, Error> {
+    let entries = match fs::read_dir(path(root, relative)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error.into()),
+    };
+    let mut names = entries
+        .map(|entry| {
+            let entry = entry?;
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::Validation("non-UTF-8 CRUD path".into()))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    names.sort();
+    Ok(names)
+}
+
+pub(crate) fn read(root: &Path, relative: &str) -> Result<String, Error> {
+    fs::read_to_string(path(root, relative)?).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::NotFound
+        } else {
+            error.into()
+        }
+    })
+}
+
+pub(crate) fn write(path: String, bytes: String) -> FileChange {
+    FileChange::Write {
+        path,
+        bytes: bytes.into_bytes(),
+    }
+}
+
+pub(crate) fn commit<T>(
+    space: &Space,
+    actor: &Actor,
+    grant: &Grant,
+    subject: &SubjectContext,
+    changes: Vec<FileChange>,
+    value: T,
+) -> Result<WriteResult<T>, Error> {
+    let request = CommitRequest::new(subject.op, subject.default_subject()?, changes);
+    let result = Writer::new(space).commit(actor, grant, &request)?;
+    Ok(WriteResult {
+        value,
+        batch: result.batch,
+        commits: result.commits,
+    })
+}

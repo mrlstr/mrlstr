@@ -5,6 +5,55 @@ use common::{TestResult, agent};
 use mrlstr_core::{Actor, Author, Error, Grant, SpaceInput, profile, space};
 
 #[test]
+fn list_crud_and_slug_collisions() -> TestResult {
+    use mrlstr_core::{CommitMeta, Kind, ListInput, ListSchema, Op, list};
+    let fixture = common::Fixture::initialized()?;
+    let actor = common::human();
+    let grant = common::human_grant();
+    let input = || ListInput {
+        name: "Reading".into(),
+        kind: Kind::Checklist,
+        fields: vec![],
+        commit_template: None,
+    };
+    let first = list::create(&fixture.space, input(), &actor, &grant)?;
+    let id = first.value.manifest.id;
+    assert_eq!(first.value.slug, "reading");
+    assert_eq!(
+        list::create(&fixture.space, input(), &actor, &grant)?
+            .value
+            .slug,
+        "reading-2"
+    );
+    let schema = list::update_schema(
+        &fixture.space,
+        id,
+        ListSchema {
+            name: None,
+            fields: vec![],
+            commit_template: Some("{op} custom".into()),
+        },
+        &actor,
+        &grant,
+    )?;
+    assert_eq!(
+        CommitMeta::read(&fixture.space, &schema.commits[0])?.op,
+        Op::UpdateListSchema
+    );
+    let renamed = list::rename(&fixture.space, id, "Books", &actor, &grant)?;
+    assert_eq!(renamed.value.manifest.id, id);
+    assert_eq!(renamed.value.slug, "books");
+    assert_eq!(list::all(&fixture.space, &actor, &grant)?.len(), 2);
+    list::delete(&fixture.space, id, &actor, &grant)?;
+    assert!(matches!(
+        list::get(&fixture.space, id, &actor, &grant),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(fixture.commit_count()?, 6);
+    fixture.assert_clean()
+}
+
+#[test]
 fn profile_create_open_and_space_creation() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("profile");
