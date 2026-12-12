@@ -1,12 +1,13 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
-//! Manifest validation, format policy, Actors, and pathspec Grants are
-//! implemented; the commit seam, CRUD, the index, and history operations remain
-//! later M1 tickets.
+//! Manifest validation, format policy, and the attributed commit seam with its
+//! tree-diff permission check are implemented; List/Item CRUD, the index, and
+//! history operations remain later M1 tickets.
 
 #![forbid(unsafe_code)]
 
 pub mod actor;
+pub mod commit;
 pub mod document;
 pub mod domain;
 pub mod error;
@@ -19,8 +20,12 @@ pub mod profile;
 pub mod repository;
 pub mod slug;
 pub mod space;
+pub mod subject;
 
 pub use actor::{Actor, ActorId, ActorKind, Clock};
+pub use commit::{
+    Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,
+};
 pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{GrantLevel, Item, Kind, List, Space};
 pub use error::Error;
@@ -31,3 +36,4 @@ pub use manifest::{
 };
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
+pub use subject::SubjectContext;

@@ -45,6 +45,16 @@ Design questions settled in conversation. Each entry says what was decided and w
 - M1 is delivered as ten tracer-bullet tickets on GitHub Issues: manifests+slugs+format+schema; Item serializer; commit with trailers+Actor+pathspec check; List/Item CRUD; SQLite index; watcher; history ops; Context Entries; perf gates + Windows CI; docs/ADRs/skill skeleton.
 - Item and List identity is scoped by Space in the index (a cloned Space duplicates their ULIDs; a partial cross-Space move can leave one ULID in two Spaces). A cloned Space gets a new Space ULID.
 
+## 2026-12-12 — #10 commits
+
+- `Error::Permission` is a struct variant `{ path, level }`: the first denied path of the actual tree diff and the `RuleLevel` the Grant gives it, so M3/M4 can turn a Propose denial into a Proposal. A Grant for another Space is denied with an empty path and level `none`.
+- Default subjects are `{op}: {count} {object} in {list}`, with the Op's object category singular for one and plural otherwise (`add_items: 3 items in Reading`). Commit Template rendering is a public function (`render_subject`) that the Writer never applies by itself; CRUD may opt in later without a format change. `{kind}` is the List Kind for List operations and the object category otherwise; line breaks and control characters in `{list}`/`{title}` become spaces.
+- The candidate tree is built in an in-memory SHA-256 index loaded from HEAD, with blobs written from the prepared bytes, so worktree line endings, filters, and the repository index never shape a Commit. The tree diff uses libgit2 rename detection; a rename is checked on both paths.
+- After publication the Writer writes the committed blob bytes verbatim to the changed worktree paths, removes deleted/renamed sources and emptied directories, and refreshes only those index entries. A failure there leaves the Commit published and the worktree dirty, which the dirty-worktree rule then blocks until reconciled.
+- Dirty-worktree: any tracked or staged difference, an in-progress repository operation, or an untracked or ignored file under `lists/`, `context/`, or at `_space.toml` blocks a write; untracked files elsewhere are left alone. Before the first Commit only, an untracked file whose bytes equal the prepared write is accepted, because `Space::open` requires `_space.toml` on disk.
+- Grant patterns are gitignore-style without negation: a pattern without `/` matches basenames, a leading `/` anchors, a trailing `/` matches a directory's contents, `*` stays in one directory, and `**` spans directories. `!` patterns are rejected rather than ignored.
+- The previous M0 `domain::Grant` (agent id, Space name, level) is replaced by `permission::Grant` (`space_id`, `level`, `rules`, `reveal`); the agent binding moves to M3 Grant loading.
+
 ## M1 ticket 1 — Manifest implementation choices
 
 - Canonical TOML uses a small emitter over serde-produced `toml::Value`: explicitly sort maps regardless of unified Cargo features, emit root scalars before ordered table sections, and force stable double-quoted strings. Nested maps/value arrays are inline, matching the Field options example.

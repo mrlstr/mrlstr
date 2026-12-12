@@ -482,7 +482,7 @@ pub fn rebuild(profile: &Profile, actor: &Actor) -> Result<()>;
 pub(crate) fn query(index: &Index, sql: &str, params: &[SqlValue], actor: &Actor) -> Result<Vec<IndexRow>>;
 
 pub enum Error {
-    Permission,
+    Permission { path: String, level: RuleLevel },
     Conflict { items: Vec<Ulid> },
     Format { found: u32, supported: u32 },
     DirtyWorktree,
@@ -491,6 +491,9 @@ pub enum Error {
 }
 ```
 
+`Permission` names the first denied path of the actual tree diff and the
+`RuleLevel` (`none`, `read`, `propose`, `write`) the Grant gives it, so a
+later Proposal flow can distinguish Propose from None.
 Internal raw query is read-only, parameterized, and never exposed to clients;
 the Actor's visible Spaces constrain results. Storage diagnostics and published
 Commit recovery details accompany errors; this enum is the requested domain

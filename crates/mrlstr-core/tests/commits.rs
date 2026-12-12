@@ -1,0 +1,490 @@
+//! The commit seam through real SHA-256 repositories: trailers, Actors, OIDs,
+//! the dirty-worktree rule, and empty diffs.
+
+mod common;
+
+use std::fs;
+
+use common::{
+    Fixture, LIST_TOML, SPACE_TOML, TestResult, agent, human, item, item_path, request, space_id,
+    write,
+};
+use git2::{ObjectFormat, Oid as GitOid, Repository};
+use mrlstr_core::{
+    Actor, ActorId, ActorKind, Batch, CommitMeta, CommitRequest, Error, FileChange, Grant,
+    GrantLevel, Oid, Op, space::Space,
+};
+use ulid::Ulid;
+
+#[test]
+fn repo_init_sha256() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    mrlstr_core::repository::init(dir.path())?;
+    fs::write(dir.path().join("_space.toml"), SPACE_TOML)?;
+    let space = Space::open(dir.path())?;
+    let result = mrlstr_core::Writer::new(&space).commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &CommitRequest::new(
+            Op::InitSpace,
+            "init_space: 1 space in Home",
+            vec![write("_space.toml", SPACE_TOML)],
+        ),
+    )?;
+    let reopened = Repository::open(dir.path())?;
+    assert_eq!(reopened.object_format(), ObjectFormat::Sha256);
+    let head = reopened.head()?;
+    assert_eq!(head.shorthand()?, "main");
+    let commit = head.peel_to_commit()?;
+    assert_eq!(commit.parent_count(), 0, "unborn HEAD gives a root Commit");
+    assert_eq!(result.commits, vec![Oid::from_git(commit.id())?]);
+    let tree = commit.tree()?;
+    let entry = tree.get_name("_space.toml").ok_or("missing manifest")?;
+    assert_eq!(
+        reopened.find_blob(entry.id())?.content(),
+        SPACE_TOML.as_bytes()
+    );
+    assert_eq!(commit.id().to_string().len(), 64);
+    Space::open(dir.path())?.ensure_writable()?;
+    Ok(())
+}
+
+#[test]
+fn second_commit_has_one_parent_and_leaves_worktree_clean() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let first = fixture.head()?;
+    fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "hello\n")]),
+    )?;
+    let repo = fixture.repo()?;
+    let commit = repo.head()?.peel_to_commit()?;
+    assert_eq!(commit.parent_count(), 1);
+    assert_eq!(commit.parent_id(0)?.to_string(), first);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("context").join("notes.md"))?,
+        "hello\n"
+    );
+    fixture.assert_clean()
+}
+
+#[test]
+fn commit_actor_trailers() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let batch = Batch::from(Ulid::from_string("01JF00000000000000000BATCH")?);
+    let cases: [(Actor, Grant, &str, &str, String); 2] = [
+        (
+            human(),
+            Grant::implicit_human(space_id()),
+            "Alex",
+            "alex@laptop",
+            format!("human:{}", common::PROFILE_ID),
+        ),
+        (
+            agent(),
+            Grant::default_rules(space_id(), GrantLevel::Write),
+            "Scout",
+            "agent+01JF0000000000000000000AGT@mrlstr.local",
+            format!("agent:{}", common::AGENT_ID),
+        ),
+    ];
+    for (index, (actor, grant, name, email, identity)) in cases.into_iter().enumerate() {
+        let result = fixture.writer().commit(
+            &actor,
+            &grant,
+            &CommitRequest::new(
+                Op::ContextSet,
+                "context_set: 1 context entry in Home",
+                vec![write("context/notes.md", format!("note {index}\n"))],
+            )
+            .with_batch(batch),
+        )?;
+        assert_eq!(result.batch, batch);
+        let repo = fixture.repo()?;
+        let commit = repo.find_commit(result.commits[0].to_git()?)?;
+        for signature in [commit.author(), commit.committer()] {
+            assert_eq!(signature.name(), Ok(name));
+            assert_eq!(signature.email(), Ok(email));
+            assert_eq!(signature.when().seconds(), 1_796_000_000);
+        }
+        let message = commit.message()?;
+        assert_eq!(
+            message,
+            format!(
+                "context_set: 1 context entry in Home\n\nMrLstr-Actor: {identity}\nMrLstr-Batch: 01JF00000000000000000BATCH\nMrLstr-Op: context_set\n"
+            )
+        );
+        assert_eq!(message.matches("\n\n").count(), 1);
+        assert!(message.lines().all(|line| line.trim_end() == line));
+        let meta = CommitMeta::from_commit(&commit)?;
+        assert_eq!(meta.actor, actor.identity());
+        assert_eq!(meta.actor.to_string(), identity);
+        assert_eq!(meta.batch, batch);
+        assert_eq!(meta.op, Op::ContextSet);
+        assert_eq!(meta.subject, "context_set: 1 context entry in Home");
+        assert_eq!(meta.oid, result.commits[0]);
+        assert_eq!(CommitMeta::read(&fixture.space, &meta.oid)?, meta);
+    }
+    let identity: ActorId = format!("agent:{}", common::AGENT_ID).parse()?;
+    assert_eq!(identity.kind, ActorKind::Agent);
+    for bad in [
+        "robot:01JF0000000000000000000AGT",
+        "agent:01jf0000000000000000000agt",
+        "agent",
+    ] {
+        assert!(bad.parse::<ActorId>().is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+#[test]
+fn op_vocabulary_is_snake_case() -> TestResult {
+    let all = [
+        (Op::InitSpace, "init_space"),
+        (Op::CreateList, "create_list"),
+        (Op::UpdateListSchema, "update_list_schema"),
+        (Op::RenameList, "rename_list"),
+        (Op::DeleteList, "delete_list"),
+        (Op::AddItems, "add_items"),
+        (Op::UpdateItems, "update_items"),
+        (Op::DeleteItems, "delete_items"),
+        (Op::MoveItems, "move_items"),
+        (Op::Revert, "revert"),
+        (Op::UndoBatch, "undo_batch"),
+        (Op::RestoreList, "restore_list"),
+        (Op::ContextSet, "context_set"),
+        (Op::ContextDelete, "context_delete"),
+        (Op::MigrateFormat, "migrate_format"),
+    ];
+    for (op, text) in all {
+        assert_eq!(op.to_string(), text);
+        assert_eq!(text.parse::<Op>()?, op);
+        assert_eq!(serde_json::to_string(&op)?, format!("\"{text}\""));
+    }
+    assert!("AddItems".parse::<Op>().is_err());
+    Ok(())
+}
+
+#[test]
+fn oid_64_chars_end_to_end() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    )?;
+    let oid = &result.commits[0];
+    assert_eq!(oid.as_str().len(), 64);
+    assert!(
+        oid.as_str()
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert_eq!(oid.as_str(), fixture.head()?);
+    let parsed = GitOid::from_str_ext(oid.as_str(), ObjectFormat::Sha256)?;
+    assert_eq!(parsed, fixture.repo()?.head()?.peel_to_commit()?.id());
+    assert_eq!(oid.to_git()?, parsed);
+    assert_eq!(oid.as_str().parse::<Oid>()?, *oid);
+    let sha1_spelling = &oid.as_str()[..40];
+    assert!(Oid::parse(sha1_spelling).is_err());
+    assert!(Oid::parse(&oid.as_str().to_uppercase()).is_err());
+    let meta = CommitMeta::read(&fixture.space, oid)?;
+    assert_eq!(meta.oid.as_str().len(), 64);
+    Ok(())
+}
+
+#[test]
+fn empty_diff_is_rejected_without_a_commit() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let before = fixture.head()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::InitSpace, vec![write("_space.toml", SPACE_TOML)]),
+    );
+    assert!(matches!(result, Err(Error::Validation(message)) if message == "no changes to commit"));
+    let none = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::AddItems, vec![]),
+    );
+    assert!(matches!(none, Err(Error::Validation(_))));
+    assert_eq!(fixture.head()?, before);
+    assert_eq!(fixture.commit_count()?, 1);
+    fixture.assert_clean()
+}
+
+#[test]
+fn dirty_worktree_tracked_modification_is_rejected_before_staging() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let before = fixture.head()?;
+    let tracked = fixture.root().join("lists/reading/_list.toml");
+    fs::write(&tracked, format!("{LIST_TOML}# external\n"))?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)));
+    assert_eq!(fixture.head()?, before);
+    assert!(!fixture.root().join("context").exists());
+    assert_eq!(
+        fs::read_to_string(&tracked)?,
+        format!("{LIST_TOML}# external\n"),
+        "the external edit is never swept into a Commit"
+    );
+    let repo = fixture.repo()?;
+    let statuses = repo.statuses(None)?;
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(
+        statuses.get(0).ok_or("status")?.status(),
+        git2::Status::WT_MODIFIED
+    );
+    Ok(())
+}
+
+#[test]
+fn dirty_worktree_staged_change_is_rejected() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let repo = fixture.repo()?;
+    let mut index = repo.index()?;
+    index.remove_path(std::path::Path::new(&item_path("reading")))?;
+    index.write()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)));
+    Ok(())
+}
+
+#[test]
+fn dirty_worktree_untracked_inside_managed_paths_is_rejected() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let before = fixture.head()?;
+    let stray = fixture.root().join("lists/reading/items/stray.md");
+    fs::write(&stray, "external\n")?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)));
+    assert_eq!(fixture.head()?, before);
+    fs::remove_file(&stray)?;
+
+    fs::create_dir_all(fixture.root().join("context"))?;
+    fs::write(fixture.root().join("context/other.md"), "external\n")?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)));
+    assert_eq!(fixture.head()?, before);
+    Ok(())
+}
+
+#[test]
+fn ignored_files_inside_managed_paths_are_still_dirty() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    fs::write(fixture.root().join(".gitignore"), "lists/\n")?;
+    fs::write(fixture.root().join("lists/reading/items/hidden.md"), "x\n")?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)));
+    Ok(())
+}
+
+#[test]
+fn untracked_files_outside_managed_paths_are_allowed_and_kept() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    fs::write(fixture.root().join("notes.txt"), "mine\n")?;
+    fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    )?;
+    let repo = fixture.repo()?;
+    let tree = repo.head()?.peel_to_tree()?;
+    assert!(tree.get_name("notes.txt").is_none(), "never swept in");
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("notes.txt"))?,
+        "mine\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_paths_are_rejected() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let grant = Grant::implicit_human(space_id());
+    for path in [
+        "../escape.md",
+        "lists/../_space.toml",
+        "lists/reading/./_list.toml",
+        "lists//_list.toml",
+        "lists\\reading\\_list.toml",
+        "/_space.toml",
+        "notes.txt",
+        ".git/config",
+        "lists/Reading/_list.toml",
+        "lists/reading/items/not-a-ulid.md",
+        "lists/reading/items/01arz3ndektsv4rrffq69g5fay.md",
+        "lists/reading/other.toml",
+        "context/Bad Key.md",
+        "context/nested/key.md",
+        "context/con.md",
+        "C:/_space.toml",
+        "",
+    ] {
+        let result = fixture.writer().commit(
+            &human(),
+            &grant,
+            &request(Op::AddItems, vec![write(path, "x\n")]),
+        );
+        assert!(
+            matches!(result, Err(Error::Validation(_))),
+            "{path:?}: {result:?}"
+        );
+    }
+    let duplicate = fixture.writer().commit(
+        &human(),
+        &grant,
+        &request(
+            Op::ContextSet,
+            vec![write("context/a.md", "1\n"), write("context/a.md", "2\n")],
+        ),
+    );
+    assert!(matches!(duplicate, Err(Error::Validation(_))));
+    let missing = fixture.writer().commit(
+        &human(),
+        &grant,
+        &request(
+            Op::ContextDelete,
+            vec![FileChange::Delete {
+                path: "context/absent.md".into(),
+            }],
+        ),
+    );
+    assert!(matches!(missing, Err(Error::NotFound)));
+    assert_eq!(fixture.commit_count()?, 1);
+    fixture.assert_clean()
+}
+
+#[test]
+fn invalid_subjects_are_rejected() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    for subject in ["", "  ", "two\nlines", "cr\rhere", "nul\0", " padded"] {
+        let result = fixture.writer().commit(
+            &human(),
+            &Grant::implicit_human(space_id()),
+            &CommitRequest::new(
+                Op::ContextSet,
+                subject,
+                vec![write("context/notes.md", "x\n")],
+            ),
+        );
+        assert!(matches!(result, Err(Error::Validation(_))), "{subject:?}");
+    }
+    assert_eq!(fixture.commit_count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn future_format_blocks_the_writer() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let before = fixture.head()?;
+    fs::write(
+        fixture.root().join("_space.toml"),
+        SPACE_TOML.replace("format = 1", "format = 2"),
+    )?;
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Format {
+            found: 2,
+            supported: 1
+        })
+    ));
+    assert_eq!(fixture.head()?, before);
+    Ok(())
+}
+
+#[test]
+fn delete_and_rename_update_worktree_and_index() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let human_grant = Grant::implicit_human(space_id());
+    fixture.writer().commit(
+        &human(),
+        &human_grant,
+        &request(
+            Op::MoveItems,
+            vec![
+                write(
+                    "lists/archive/_list.toml",
+                    LIST_TOML.replace("Reading", "Archive"),
+                ),
+                FileChange::Rename {
+                    from: item_path("reading"),
+                    to: item_path("archive"),
+                    bytes: item("First"),
+                },
+            ],
+        ),
+    )?;
+    assert!(!fixture.root().join(item_path("reading")).exists());
+    assert!(
+        !fixture.root().join("lists/reading/items").exists(),
+        "emptied directory removed"
+    );
+    assert_eq!(
+        fs::read(fixture.root().join(item_path("archive")))?,
+        item("First")
+    );
+    fixture.assert_clean()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant,
+        &request(
+            Op::DeleteItems,
+            vec![FileChange::Delete {
+                path: item_path("archive"),
+            }],
+        ),
+    )?;
+    assert_eq!(result.value.len(), 1);
+    assert!(!fixture.root().join(item_path("archive")).exists());
+    assert!(fixture.root().join("lists/archive/_list.toml").exists());
+    fixture.assert_clean()
+}
+
+#[test]
+fn committed_bytes_ignore_worktree_line_ending_settings() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    fixture.repo()?.config()?.set_bool("core.autocrlf", true)?;
+    let bytes = b"line one\nline two\n".to_vec();
+    let result = fixture.writer().commit(
+        &human(),
+        &Grant::implicit_human(space_id()),
+        &request(
+            Op::ContextSet,
+            vec![write("context/notes.md", bytes.clone())],
+        ),
+    )?;
+    let repo = fixture.repo()?;
+    let tree = repo.find_commit(result.commits[0].to_git()?)?.tree()?;
+    let entry = tree.get_path(std::path::Path::new("context/notes.md"))?;
+    assert_eq!(repo.find_blob(entry.id())?.content(), bytes.as_slice());
+    assert_eq!(fs::read(fixture.root().join("context/notes.md"))?, bytes);
+    Ok(())
+}

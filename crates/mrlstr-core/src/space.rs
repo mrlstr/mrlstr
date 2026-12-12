@@ -1,8 +1,7 @@
 //! Repository-backed Space handle with a format-only write gate.
 //!
-//! Actual mutations, Actor checks, clean-worktree enforcement, and attributed
-//! Commits belong to later M1 tickets. `ensure_writable` is their mandatory
-//! format preflight, not an authorization decision or a mutation API.
+//! `ensure_writable` is the mandatory format preflight of
+//! [`crate::commit::Writer`], not an authorization decision or a mutation API.
 
 use std::{
     fs,
@@ -40,6 +39,19 @@ impl Space {
         }
         let state = read_state(&root)?;
         Ok(Self { root, state })
+    }
+
+    /// Canonical worktree root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Space ULID, unless the manifest is an opaque future format.
+    pub const fn id(&self) -> Option<ulid::Ulid> {
+        match &self.state {
+            FormatState::Supported(manifest) => Some(manifest.id),
+            FormatState::ReadOnly { .. } => None,
+        }
     }
 
     /// Initial manifest state; future content is available only as opaque TOML.

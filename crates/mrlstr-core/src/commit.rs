@@ -1,0 +1,825 @@
+//! The write seam: attributed Commits of prepared trees, checked against the
+//! actual tree diff.
+//!
+//! [`Writer::commit`] runs these steps in order. Every step before (h) fails
+//! without touching HEAD, the Git index, or the worktree; objects written to the
+//! object database by (d) are unreachable and harmless.
+//!
+//! - (a) Format gate: a read-only Space returns [`Error::Format`].
+//! - (a2) Input preflight: a Grant for another Space returns
+//!   [`Error::Permission`] with an empty path; an invalid subject or Actor
+//!   signature returns [`Error::Validation`]; a detached HEAD is rejected.
+//! - (b) Dirty-worktree rule: tracked worktree and index must equal HEAD, no
+//!   operation (merge, rebase) may be in progress, and no untracked file may
+//!   exist under `lists/`, `context/`, or at `_space.toml`, else
+//!   [`Error::DirtyWorktree`]. Untracked files elsewhere are left alone. Before
+//!   the first Commit only, an untracked file whose bytes equal the prepared
+//!   write for that path is accepted, because a Space cannot be opened without
+//!   `_space.toml` on disk.
+//! - (c) Path validation: each path must be `_space.toml`,
+//!   `lists/<slug>/_list.toml`, `lists/<slug>/items/<ULID>.md`, or
+//!   `context/<key>.md`; no path may repeat; deleted and renamed sources must
+//!   exist in HEAD; no existing worktree component may be a symlink.
+//! - (d) Candidate tree: an in-memory SHA-256 index is loaded from the HEAD
+//!   tree, blobs are written from the prepared bytes, and the tree is written to
+//!   the object database. The repository's index file and worktree are not used,
+//!   so worktree line endings and filters cannot affect the Commit.
+//! - (e) Actual diff: HEAD tree to candidate tree with rename detection.
+//! - (f) An empty diff returns [`Error::Validation`]; there are no empty Commits.
+//! - (g) Permission: the Grant is checked against the actual diff, never the
+//!   caller's claimed paths.
+//! - (h) Commit: author and committer are the Actor; the message is the subject,
+//!   one blank line, and the three trailers. HEAD's branch is updated only if it
+//!   still points at the parent read in (d) (libgit2 compares the tip).
+//! - (i) Worktree: changed files are written or removed and the same paths are
+//!   refreshed in the repository index, so worktree and index equal HEAD.
+//! - (j) The result carries the Batch and the 64-hex Commit OID.
+//!
+//! A failure in (i) happens after publication: the Commit exists and the
+//! worktree must be reconciled with HEAD before the next write, which the
+//! dirty-worktree rule enforces.
+
+use std::{
+    collections::HashSet,
+    fmt, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use git2::{
+    Delta, DiffFindOptions, Index, IndexEntry, IndexTime, ObjectFormat, Repository,
+    RepositoryState, Status, StatusOptions, Tree,
+};
+use ulid::Ulid;
+
+use crate::{
+    Error, Oid,
+    actor::{Actor, ActorId, Clock},
+    permission::{ChangeKind, Grant, PathChange},
+    slug,
+    space::Space,
+    subject,
+};
+
+const TRAILER_ACTOR: &str = "MrLstr-Actor";
+const TRAILER_BATCH: &str = "MrLstr-Batch";
+const TRAILER_OP: &str = "MrLstr-Op";
+const FILE_MODE: u32 = 0o100_644;
+
+/// The `MrLstr-Op` vocabulary of M1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    /// Create a Space.
+    InitSpace,
+    /// Create a List.
+    CreateList,
+    /// Change a List's Fields, Views, Kind, or Commit Template.
+    UpdateListSchema,
+    /// Rename a List.
+    RenameList,
+    /// Delete a List.
+    DeleteList,
+    /// Add Items.
+    AddItems,
+    /// Update Items.
+    UpdateItems,
+    /// Delete Items.
+    DeleteItems,
+    /// Move Items between Lists.
+    MoveItems,
+    /// Revert one Commit.
+    Revert,
+    /// Revert every Commit of a Batch.
+    UndoBatch,
+    /// Restore a List from an earlier Commit.
+    RestoreList,
+    /// Set a Context Entry.
+    ContextSet,
+    /// Delete a Context Entry.
+    ContextDelete,
+    /// Migrate manifests to the current format.
+    MigrateFormat,
+}
+
+/// The object category an [`Op`] counts in its default subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectCategory {
+    /// Spaces.
+    Space,
+    /// Lists.
+    List,
+    /// Items.
+    Item,
+    /// Commits.
+    Commit,
+    /// Batches.
+    Batch,
+    /// Context Entries.
+    ContextEntry,
+    /// Manifests.
+    Manifest,
+}
+
+impl ObjectCategory {
+    /// Lowercase singular noun.
+    pub const fn singular(self) -> &'static str {
+        match self {
+            Self::Space => "space",
+            Self::List => "list",
+            Self::Item => "item",
+            Self::Commit => "commit",
+            Self::Batch => "batch",
+            Self::ContextEntry => "context entry",
+            Self::Manifest => "manifest",
+        }
+    }
+
+    /// Lowercase plural noun.
+    pub const fn plural(self) -> &'static str {
+        match self {
+            Self::Space => "spaces",
+            Self::List => "lists",
+            Self::Item => "items",
+            Self::Commit => "commits",
+            Self::Batch => "batches",
+            Self::ContextEntry => "context entries",
+            Self::Manifest => "manifests",
+        }
+    }
+}
+
+const OPS: [Op; 15] = [
+    Op::InitSpace,
+    Op::CreateList,
+    Op::UpdateListSchema,
+    Op::RenameList,
+    Op::DeleteList,
+    Op::AddItems,
+    Op::UpdateItems,
+    Op::DeleteItems,
+    Op::MoveItems,
+    Op::Revert,
+    Op::UndoBatch,
+    Op::RestoreList,
+    Op::ContextSet,
+    Op::ContextDelete,
+    Op::MigrateFormat,
+];
+
+impl Op {
+    /// The `MrLstr-Op` trailer value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InitSpace => "init_space",
+            Self::CreateList => "create_list",
+            Self::UpdateListSchema => "update_list_schema",
+            Self::RenameList => "rename_list",
+            Self::DeleteList => "delete_list",
+            Self::AddItems => "add_items",
+            Self::UpdateItems => "update_items",
+            Self::DeleteItems => "delete_items",
+            Self::MoveItems => "move_items",
+            Self::Revert => "revert",
+            Self::UndoBatch => "undo_batch",
+            Self::RestoreList => "restore_list",
+            Self::ContextSet => "context_set",
+            Self::ContextDelete => "context_delete",
+            Self::MigrateFormat => "migrate_format",
+        }
+    }
+
+    /// The object category counted by the default subject.
+    pub const fn object(self) -> ObjectCategory {
+        match self {
+            Self::InitSpace => ObjectCategory::Space,
+            Self::CreateList
+            | Self::UpdateListSchema
+            | Self::RenameList
+            | Self::DeleteList
+            | Self::RestoreList => ObjectCategory::List,
+            Self::AddItems | Self::UpdateItems | Self::DeleteItems | Self::MoveItems => {
+                ObjectCategory::Item
+            }
+            Self::Revert => ObjectCategory::Commit,
+            Self::UndoBatch => ObjectCategory::Batch,
+            Self::ContextSet | Self::ContextDelete => ObjectCategory::ContextEntry,
+            Self::MigrateFormat => ObjectCategory::Manifest,
+        }
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Op {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        OPS.into_iter()
+            .find(|op| op.as_str() == value)
+            .ok_or_else(|| Error::Validation(format!("unknown MrLstr-Op {value:?}")))
+    }
+}
+
+/// A Batch identity shared by the Commits of one logical operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Batch(Ulid);
+
+impl Batch {
+    /// A new Batch with a fresh ULID.
+    #[expect(
+        clippy::new_without_default,
+        reason = "a Default Batch would hide that every call mints a fresh identity"
+    )]
+    pub fn new() -> Self {
+        Self(Ulid::generate())
+    }
+
+    /// The Batch ULID.
+    pub const fn id(self) -> Ulid {
+        self.0
+    }
+}
+
+impl From<Ulid> for Batch {
+    fn from(id: Ulid) -> Self {
+        Self(id)
+    }
+}
+
+impl fmt::Display for Batch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// One prepared file change; bytes come from the serializers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    /// Create or replace a file.
+    Write {
+        /// Repository-relative `/` path.
+        path: String,
+        /// Exact file bytes.
+        bytes: Vec<u8>,
+    },
+    /// Remove a file present in HEAD.
+    Delete {
+        /// Repository-relative `/` path.
+        path: String,
+    },
+    /// Move a file present in HEAD, with its new bytes.
+    Rename {
+        /// Current path.
+        from: String,
+        /// New path.
+        to: String,
+        /// Exact bytes at the new path.
+        bytes: Vec<u8>,
+    },
+}
+
+/// A requested Commit: operation, Batch, subject, and prepared changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRequest {
+    /// Operation code for the `MrLstr-Op` trailer.
+    pub op: Op,
+    /// Batch for the `MrLstr-Batch` trailer.
+    pub batch: Batch,
+    /// Single-line subject, e.g. from [`subject::SubjectContext::default_subject`].
+    pub subject: String,
+    /// Prepared changes relative to HEAD.
+    pub changes: Vec<FileChange>,
+}
+
+impl CommitRequest {
+    /// A request in a new Batch.
+    pub fn new(op: Op, subject: impl Into<String>, changes: Vec<FileChange>) -> Self {
+        Self {
+            op,
+            batch: Batch::new(),
+            subject: subject.into(),
+            changes,
+        }
+    }
+
+    /// Use an existing Batch, e.g. for the second Commit of a cross-Space move.
+    #[must_use]
+    pub const fn with_batch(mut self, batch: Batch) -> Self {
+        self.batch = batch;
+        self
+    }
+}
+
+/// The value, Batch, and published Commit OIDs of a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteResult<T> {
+    /// Operation result.
+    pub value: T,
+    /// Batch of the published Commits.
+    pub batch: Batch,
+    /// Published Commit OIDs, oldest first.
+    pub commits: Vec<Oid>,
+}
+
+/// Attribution parsed from a core Commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMeta {
+    /// Commit OID.
+    pub oid: Oid,
+    /// Subject line.
+    pub subject: String,
+    /// `MrLstr-Actor` identity.
+    pub actor: ActorId,
+    /// `MrLstr-Batch` identity.
+    pub batch: Batch,
+    /// `MrLstr-Op` code.
+    pub op: Op,
+}
+
+impl CommitMeta {
+    /// Parse attribution from a Commit.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] if the message is not a core Commit message
+    /// with exactly one of each trailer.
+    pub fn from_commit(commit: &git2::Commit<'_>) -> Result<Self, Error> {
+        let message = commit
+            .message()
+            .map_err(|_| Error::Validation("commit message is not UTF-8".into()))?;
+        let (subject, actor, batch, op) = parse_message(message)?;
+        Ok(Self {
+            oid: Oid::from_git(commit.id())?,
+            subject,
+            actor,
+            batch,
+            op,
+        })
+    }
+
+    /// Read attribution of a Commit in a Space.
+    ///
+    /// # Errors
+    /// Returns repository errors for unknown OIDs and validation errors for
+    /// non-core messages.
+    pub fn read(space: &Space, oid: &Oid) -> Result<Self, Error> {
+        let repository = open_repository(space)?;
+        let commit = repository.find_commit(oid.to_git()?)?;
+        Self::from_commit(&commit)
+    }
+}
+
+/// Format a core Commit message: subject, one blank line, three trailers.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for an invalid subject.
+pub fn format_message(
+    subject: &str,
+    actor: ActorId,
+    batch: Batch,
+    op: Op,
+) -> Result<String, Error> {
+    subject::validate_subject(subject)?;
+    Ok(format!(
+        "{subject}\n\n{TRAILER_ACTOR}: {actor}\n{TRAILER_BATCH}: {batch}\n{TRAILER_OP}: {op}\n"
+    ))
+}
+
+fn parse_message(message: &str) -> Result<(String, ActorId, Batch, Op), Error> {
+    let subject = message.split('\n').next().unwrap_or_default().to_owned();
+    subject::validate_subject(&subject)?;
+    let trailers = git2::message_trailers_strs(message)?;
+    let mut actor = None;
+    let mut batch = None;
+    let mut op = None;
+    for (key, value) in trailers.iter() {
+        let slot = match key {
+            TRAILER_ACTOR => &mut actor,
+            TRAILER_BATCH => &mut batch,
+            TRAILER_OP => &mut op,
+            _ => continue,
+        };
+        if slot.replace(value.to_owned()).is_some() {
+            return Err(Error::Validation(format!("duplicate {key} trailer")));
+        }
+    }
+    let missing = |key: &str| Error::Validation(format!("missing {key} trailer"));
+    let actor = actor.ok_or_else(|| missing(TRAILER_ACTOR))?.parse()?;
+    let batch = batch.ok_or_else(|| missing(TRAILER_BATCH))?;
+    let parsed = Ulid::from_string(&batch)
+        .ok()
+        .filter(|id| id.to_string() == batch)
+        .ok_or_else(|| Error::Validation("invalid MrLstr-Batch".into()))?;
+    let op = op.ok_or_else(|| missing(TRAILER_OP))?.parse()?;
+    Ok((subject, actor, Batch(parsed), op))
+}
+
+/// Publishes attributed Commits in one Space.
+#[derive(Debug)]
+pub struct Writer<'a> {
+    space: &'a Space,
+    clock: Clock,
+}
+
+impl<'a> Writer<'a> {
+    /// A Writer using the system clock.
+    pub const fn new(space: &'a Space) -> Self {
+        Self {
+            space,
+            clock: Clock::System,
+        }
+    }
+
+    /// Use a fixed clock for deterministic signatures.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Commit prepared changes as `actor` under `grant`; see the module docs
+    /// for the exact order of checks.
+    ///
+    /// The value is the actual tree diff that was committed.
+    ///
+    /// # Errors
+    /// [`Error::Format`], [`Error::DirtyWorktree`], [`Error::Validation`],
+    /// [`Error::NotFound`], or [`Error::Permission`] before publication;
+    /// repository or filesystem errors at any step.
+    pub fn commit(
+        &self,
+        actor: &Actor,
+        grant: &Grant,
+        request: &CommitRequest,
+    ) -> Result<WriteResult<Vec<PathChange>>, Error> {
+        // (a) format gate
+        self.space.ensure_writable()?;
+        // (a2) Grant scope
+        if self.space.id() != Some(grant.space_id) {
+            return Err(Error::Permission {
+                path: String::new(),
+                level: crate::RuleLevel::None,
+            });
+        }
+        subject::validate_subject(&request.subject)?;
+        let signature = actor.signature(self.clock)?;
+        let repository = open_repository(self.space)?;
+        let head_commit = match repository.head() {
+            Ok(head) => Some(head.peel_to_commit()?),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        if repository.head_detached()? {
+            return Err(Error::Validation("HEAD must be on a branch".into()));
+        }
+        let head_tree = head_commit.as_ref().map(git2::Commit::tree).transpose()?;
+        let root = self.space.root();
+
+        // (b) dirty-worktree rule
+        ensure_clean(&repository, root, head_tree.is_none(), &request.changes)?;
+
+        // (c) path validation
+        validate_changes(root, head_tree.as_ref(), &request.changes)?;
+
+        // (d) candidate tree
+        let candidate = candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
+        let candidate = repository.find_tree(candidate)?;
+
+        // (e) actual diff
+        let changes = tree_diff(&repository, head_tree.as_ref(), &candidate)?;
+
+        // (f) no empty Commits
+        if changes.is_empty() {
+            return Err(Error::Validation("no changes to commit".into()));
+        }
+
+        // (g) permission check on the actual diff
+        grant.check(&changes)?;
+
+        // (h) publish
+        let message = format_message(
+            &request.subject,
+            actor.identity(),
+            request.batch,
+            request.op,
+        )?;
+        let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
+        let oid = repository.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &message,
+            &candidate,
+            &parents,
+        )?;
+
+        // (i) worktree and index follow HEAD
+        update_worktree(&repository, root, &candidate, &changes)?;
+
+        // (j)
+        Ok(WriteResult {
+            value: changes,
+            batch: request.batch,
+            commits: vec![Oid::from_git(oid)?],
+        })
+    }
+}
+
+fn open_repository(space: &Space) -> Result<Repository, Error> {
+    let repository = Repository::open(space.root())?;
+    if repository.object_format() != ObjectFormat::Sha256 {
+        return Err(Error::Validation(
+            "space must be a SHA-256 repository".into(),
+        ));
+    }
+    Ok(repository)
+}
+
+fn is_managed(path: &str) -> bool {
+    path == "_space.toml" || path.starts_with("lists/") || path.starts_with("context/")
+}
+
+fn ensure_clean(
+    repository: &Repository,
+    root: &Path,
+    unborn: bool,
+    changes: &[FileChange],
+) -> Result<(), Error> {
+    if repository.state() != RepositoryState::Clean {
+        return Err(Error::DirtyWorktree);
+    }
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(true)
+        .recurse_ignored_dirs(true)
+        .exclude_submodules(false);
+    let statuses = repository.statuses(Some(&mut options))?;
+    for entry in statuses.iter() {
+        let status = entry.status();
+        let path = std::str::from_utf8(entry.path_bytes()).map_err(|_| Error::DirtyWorktree)?;
+        // An untracked .gitignore must not hide files the Writer would overwrite.
+        if status == Status::WT_NEW || status == Status::IGNORED {
+            if is_managed(path) && !(unborn && prepared_equals_disk(root, path, changes)) {
+                return Err(Error::DirtyWorktree);
+            }
+        } else if !status.is_empty() {
+            return Err(Error::DirtyWorktree);
+        }
+    }
+    Ok(())
+}
+
+fn prepared_equals_disk(root: &Path, path: &str, changes: &[FileChange]) -> bool {
+    changes.iter().any(|change| match change {
+        FileChange::Write {
+            path: target,
+            bytes,
+        }
+        | FileChange::Rename {
+            to: target, bytes, ..
+        } => target == path && fs::read(worktree_path(root, path)).is_ok_and(|disk| disk == *bytes),
+        FileChange::Delete { .. } => false,
+    })
+}
+
+fn validate_changes(
+    root: &Path,
+    head: Option<&Tree<'_>>,
+    changes: &[FileChange],
+) -> Result<(), Error> {
+    if changes.is_empty() {
+        return Err(Error::Validation("no changes to commit".into()));
+    }
+    let mut seen = HashSet::new();
+    for change in changes {
+        let (written, removed) = match change {
+            FileChange::Write { path, .. } => (Some(path), None),
+            FileChange::Delete { path } => (None, Some(path)),
+            FileChange::Rename { from, to, .. } => (Some(to), Some(from)),
+        };
+        for path in written.into_iter().chain(removed) {
+            validate_path(path)?;
+            if !seen.insert(path.as_str()) {
+                return Err(Error::Validation(format!(
+                    "path {path:?} appears in more than one change"
+                )));
+            }
+            ensure_no_symlink(root, path)?;
+        }
+        if let Some(path) = removed
+            && !head.is_some_and(|tree| {
+                tree.get_path(Path::new(path))
+                    .is_ok_and(|entry| entry.kind() == Some(git2::ObjectType::Blob))
+            })
+        {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(())
+}
+
+/// Validate a managed Space file path.
+///
+/// Accepted shapes are `_space.toml`, `lists/<slug>/_list.toml`,
+/// `lists/<slug>/items/<ULID>.md`, and `context/<key>.md`, with `/` separators.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for any other path, including traversal,
+/// backslashes, empty components, and non-canonical ULIDs.
+pub fn validate_path(path: &str) -> Result<(), Error> {
+    let invalid = || Error::Validation(format!("invalid Space path {path:?}"));
+    if path.contains(['\\', '\0', ':']) {
+        return Err(invalid());
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let valid = match parts.as_slice() {
+        ["_space.toml"] => true,
+        ["lists", list, "_list.toml"] => slug::validate(list).is_ok(),
+        ["lists", list, "items", file] => {
+            slug::validate(list).is_ok()
+                && file.strip_suffix(".md").is_some_and(|id| {
+                    Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id)
+                })
+        }
+        ["context", file] => file
+            .strip_suffix(".md")
+            .is_some_and(|key| slug::validate(key).is_ok()),
+        _ => false,
+    };
+    if valid { Ok(()) } else { Err(invalid()) }
+}
+
+fn worktree_path(root: &Path, path: &str) -> PathBuf {
+    path.split('/')
+        .fold(root.to_path_buf(), |mut joined, part| {
+            joined.push(part);
+            joined
+        })
+}
+
+fn ensure_no_symlink(root: &Path, path: &str) -> Result<(), Error> {
+    let mut current = root.to_path_buf();
+    for part in path.split('/') {
+        current.push(part);
+        match current.symlink_metadata() {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::Validation(format!(
+                    "path {path:?} passes through a symlink"
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn candidate_tree(
+    repository: &Repository,
+    head: Option<&Tree<'_>>,
+    changes: &[FileChange],
+) -> Result<git2::Oid, Error> {
+    let mut index = Index::new_ext(ObjectFormat::Sha256)?;
+    if let Some(tree) = head {
+        index.read_tree(tree)?;
+    }
+    let mut add = |path: &str, bytes: &[u8]| -> Result<(), Error> {
+        let entry = IndexEntry {
+            ctime: IndexTime::new(0, 0),
+            mtime: IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: FILE_MODE,
+            uid: 0,
+            gid: 0,
+            file_size: u32::try_from(bytes.len())
+                .map_err(|_| Error::Validation("file exceeds 4 GiB".into()))?,
+            id: repository.blob(bytes)?,
+            flags: 0,
+            flags_extended: 0,
+            path: path.as_bytes().to_vec(),
+        };
+        index.add(&entry)?;
+        Ok(())
+    };
+    let mut removals = Vec::new();
+    for change in changes {
+        match change {
+            FileChange::Write { path, bytes } => add(path, bytes)?,
+            FileChange::Delete { path } => removals.push(path),
+            FileChange::Rename { from, to, bytes } => {
+                removals.push(from);
+                add(to, bytes)?;
+            }
+        }
+    }
+    for path in removals {
+        index.remove(Path::new(path), 0)?;
+    }
+    Ok(index.write_tree_to(repository)?)
+}
+
+fn tree_diff(
+    repository: &Repository,
+    head: Option<&Tree<'_>>,
+    candidate: &Tree<'_>,
+) -> Result<Vec<PathChange>, Error> {
+    let mut diff = repository.diff_tree_to_tree(head, Some(candidate), None)?;
+    let mut find = DiffFindOptions::new();
+    find.renames(true);
+    diff.find_similar(Some(&mut find))?;
+    let path_of = |file: git2::DiffFile<'_>| -> Result<String, Error> {
+        file.path_bytes()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Validation("diff path is not UTF-8".into()))
+    };
+    diff.deltas()
+        .map(|delta| {
+            let (path, kind) = match delta.status() {
+                Delta::Added => (path_of(delta.new_file())?, ChangeKind::Added),
+                Delta::Deleted => (path_of(delta.old_file())?, ChangeKind::Deleted),
+                Delta::Modified | Delta::Typechange => {
+                    (path_of(delta.new_file())?, ChangeKind::Modified)
+                }
+                Delta::Renamed => (
+                    path_of(delta.new_file())?,
+                    ChangeKind::Renamed {
+                        from: path_of(delta.old_file())?,
+                    },
+                ),
+                status => {
+                    return Err(Error::Validation(format!(
+                        "unexpected tree diff status {status:?}"
+                    )));
+                }
+            };
+            Ok(PathChange { path, kind })
+        })
+        .collect()
+}
+
+fn update_worktree(
+    repository: &Repository,
+    root: &Path,
+    tree: &Tree<'_>,
+    changes: &[PathChange],
+) -> Result<(), Error> {
+    let mut index = repository.index()?;
+    for change in changes {
+        if let ChangeKind::Renamed { from } = &change.kind {
+            remove_file(root, from)?;
+            index.remove_path(Path::new(from))?;
+        }
+        if change.kind == ChangeKind::Deleted {
+            remove_file(root, &change.path)?;
+            index.remove_path(Path::new(&change.path))?;
+            continue;
+        }
+        let id = tree.get_path(Path::new(&change.path))?.id();
+        let blob = repository.find_blob(id)?;
+        let target = worktree_path(root, &change.path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Committed bytes are written verbatim: no smudge or EOL filters.
+        fs::write(&target, blob.content())?;
+        index.add_path(Path::new(&change.path))?;
+        // add_path hashes through clean filters; the index must name the
+        // committed blob even if an attribute file would alter the bytes.
+        if let Some(mut entry) = index.get_path(Path::new(&change.path), 0)
+            && entry.id != id
+        {
+            entry.id = id;
+            index.add(&entry)?;
+        }
+    }
+    index.write()?;
+    Ok(())
+}
+
+fn remove_file(root: &Path, path: &str) -> Result<(), Error> {
+    let target = worktree_path(root, path);
+    match fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Git does not track directories; drop the ones this removal emptied.
+    let mut directory = target.parent();
+    while let Some(current) = directory {
+        if current == root || fs::remove_dir(current).is_err() {
+            break;
+        }
+        directory = current.parent();
+    }
+    Ok(())
+}

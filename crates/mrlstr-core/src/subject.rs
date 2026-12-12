@@ -1,0 +1,96 @@
+//! Commit subjects: the default action-based subject and Commit Template rendering.
+//!
+//! The default subject is `{op}: {count} {object} in {list}`, where `object`
+//! is the Op's object category, singular for one object and plural otherwise
+//! (`add_items: 3 items in Reading`). A List's Commit Template may replace the
+//! subject; trailers are never templatable. Rendering is a function callers
+//! opt into; the commit seam never applies a template on its own.
+
+use crate::{Error, Kind, commit::Op, manifest};
+
+/// Values available to a subject: the default form and Commit Template placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectContext {
+    /// `{op}`: the operation code.
+    pub op: Op,
+    /// `{count}`: the number of changed logical objects.
+    pub count: usize,
+    /// `{list}`: the List name, or the Space name for non-List operations.
+    pub list: String,
+    /// `{kind}` in templates: the List's Kind; `None` for non-List operations,
+    /// which use the object category instead.
+    pub list_kind: Option<Kind>,
+    /// `{title}`: the sole Item's title; ignored unless `count == 1`.
+    pub title: Option<String>,
+}
+
+impl SubjectContext {
+    /// A context without a List Kind or Item title.
+    pub fn new(op: Op, count: usize, list: impl Into<String>) -> Self {
+        Self {
+            op,
+            count,
+            list: list.into(),
+            list_kind: None,
+            title: None,
+        }
+    }
+
+    /// The deterministic default subject, e.g. `add_items: 3 items in Reading`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] if the sanitized subject is blank.
+    pub fn default_subject(&self) -> Result<String, Error> {
+        let object = self.op.object();
+        let noun = if self.count == 1 {
+            object.singular()
+        } else {
+            object.plural()
+        };
+        finish(&format!(
+            "{}: {} {noun} in {}",
+            self.op,
+            self.count,
+            single_line(&self.list)
+        ))
+    }
+}
+
+/// Check that a subject is one nonblank, trimmed line without control characters.
+///
+/// # Errors
+/// Returns [`Error::Validation`] otherwise.
+pub fn validate_subject(subject: &str) -> Result<(), Error> {
+    if manifest::is_blank(subject)
+        || subject.trim() != subject
+        || subject.chars().any(is_line_breaking)
+    {
+        return Err(Error::Validation(
+            "commit subject must be one nonblank trimmed line without control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn finish(subject: &str) -> Result<String, Error> {
+    let subject = subject.trim().to_owned();
+    validate_subject(&subject)?;
+    Ok(subject)
+}
+
+fn is_line_breaking(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+fn single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if is_line_breaking(character) {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
