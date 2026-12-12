@@ -579,8 +579,13 @@ fn head(repository: &Repository) -> Result<Option<git2::Oid>, Error> {
 }
 
 fn managed(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower == "_space.toml" || lower.starts_with("lists/") || lower.starts_with("context/")
+    is_managed_root(path.split('/').next().unwrap_or_default())
+}
+
+pub(crate) fn is_managed_root(name: &str) -> bool {
+    ["_space.toml", "lists", "context"]
+        .iter()
+        .any(|root| name.eq_ignore_ascii_case(root))
 }
 
 fn external_state(repo: &Repository) -> Result<(bool, Vec<String>), Error> {
@@ -705,7 +710,7 @@ fn walk_tree(
             .name()
             .map_err(|_| Error::Validation("non-UTF-8 tree path".into()))?;
         let path = format!("{prefix}{name}");
-        if prefix.is_empty() && !matches!(name, "_space.toml" | "lists" | "context") {
+        if prefix.is_empty() && !is_managed_root(name) {
             continue;
         }
         if entry.kind() == Some(ObjectType::Tree) {
@@ -745,7 +750,7 @@ fn walk_current(
             .file_name()
             .into_string()
             .map_err(|_| Error::Validation("non-UTF-8 worktree path".into()))?;
-        if prefix.is_empty() && !matches!(name.as_str(), "_space.toml" | "lists" | "context") {
+        if prefix.is_empty() && !is_managed_root(&name) {
             continue;
         }
         let relative = format!("{prefix}{name}");

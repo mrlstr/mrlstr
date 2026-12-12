@@ -17,7 +17,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     profile: Profile,
     space: Space,
     actor: Actor,
@@ -83,7 +83,7 @@ impl Fixture {
         let mut index = Index::open_path(&dir.path().join("index.sqlite"))?;
         index.sync_space(&space)?;
         Ok(Self {
-            _dir: dir,
+            dir,
             profile,
             space,
             actor,
@@ -199,6 +199,47 @@ fn slow_subscribers_are_bounded_and_report_lag() -> TestResult {
     assert_eq!(queued.len(), 2);
     watcher.inject(Ok(fixture.touched()));
     assert_eq!(receive(&slow)?.dropped_since_last, 98);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn failures_remain_observable_without_subscribers_and_errors_report_lag() -> TestResult {
+    let fixture = Fixture::new()?;
+    let watcher = Watcher::start(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        WatcherConfig {
+            subscription_capacity: 2,
+            ..Fixture::config()
+        },
+    )?;
+    assert!(watcher.last_error().is_none());
+    watcher.inject(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+    assert!(matches!(
+        watcher.last_error().as_deref(),
+        Some(mrlstr_core::watcher::WatcherError::Notify(_))
+    ));
+    let errors = watcher.subscribe_errors();
+    for _ in 0..100 {
+        watcher.inject(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+    }
+    assert_eq!(errors.try_iter().count(), 2);
+    watcher.inject(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+    assert_eq!(errors.recv_timeout(TIMEOUT)?.dropped_since_last, 98);
+    drop(errors);
+    fs::write(fixture.space.root().join(&fixture.path), "broken")?;
+    let events = watcher.subscribe_errors();
+    watcher.inject(Ok(fixture.touched()));
+    let failure = events.recv_timeout(TIMEOUT)?;
+    assert!(matches!(
+        failure.error.as_ref(),
+        mrlstr_core::watcher::WatcherError::Core(_)
+    ));
+    assert!(Arc::ptr_eq(
+        &failure.error,
+        &watcher.last_error().ok_or("missing error")?
+    ));
     watcher.stop()?;
     Ok(())
 }
@@ -660,7 +701,7 @@ fn selected_space_skips_unreadable_candidates_but_all_is_strict() -> TestResult 
 #[test]
 fn linked_worktree_common_ref_change_updates_head_metadata() -> TestResult {
     let fixture = Fixture::new()?;
-    let main = fixture._dir.path().join("main-repository");
+    let main = fixture.dir.path().join("main-repository");
     fs::rename(fixture.space.root(), &main)?;
     let repo = git2::Repository::open(&main)?;
     repo.worktree("linked", fixture.space.root(), None)?;
@@ -707,7 +748,7 @@ fn unstage_index_replacement_clears_external_changes() -> TestResult {
     git_index.write()?;
     let restored = receive(&events)?;
     assert!(!restored.report.dirty_worktree);
-    assert!(restored.report.external_changes.is_empty());
+    assert_eq!(restored.report.external_changes, Vec::<String>::new());
     watcher.stop()?;
     Ok(())
 }
@@ -742,7 +783,7 @@ fn restoring_last_tracked_unmanaged_path_clears_external_changes() -> TestResult
     fs::write(&readme, "Original\n")?;
     let restored = receive(&events)?;
     assert!(!restored.report.dirty_worktree);
-    assert!(restored.report.external_changes.is_empty());
+    assert_eq!(restored.report.external_changes, Vec::<String>::new());
     watcher.stop()?;
     Ok(())
 }

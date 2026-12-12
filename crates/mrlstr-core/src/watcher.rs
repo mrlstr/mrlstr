@@ -11,7 +11,7 @@ use std::{
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use ulid::Ulid;
 
-use crate::{Index, Profile, Space, SyncReport};
+use crate::{Index, Profile, Space, SyncReport, index::is_managed_root};
 
 /// Native watching, synchronization, or worker lifecycle failure.
 #[derive(Debug, thiserror::Error)]
@@ -125,10 +125,23 @@ struct State {
 #[derive(Debug, Default)]
 struct Inbox {
     state: Mutex<State>,
+    last_error: Mutex<Option<Arc<WatcherError>>>,
     ready: Condvar,
 }
 
 impl Inbox {
+    fn fail(&self, state: &mut State, failure: &WatcherFailure) {
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&failure.error));
+        state.errors.retain_mut(|subscriber| {
+            let mut event = failure.clone();
+            event.dropped_since_last = subscriber.dropped;
+            subscriber.send(event)
+        });
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // No user code runs under this lock; unlike the index it holds no
         // transactional data that could be partially mutated by a panic.
@@ -204,11 +217,7 @@ impl Inbox {
                     error: Arc::new(error.into()),
                     dropped_since_last: 0,
                 };
-                state.errors.retain_mut(|subscriber| {
-                    let mut event = failure.clone();
-                    event.dropped_since_last = subscriber.dropped;
-                    subscriber.send(event)
-                });
+                self.fail(&mut state, &failure);
             }
         }
         let now = Instant::now();
@@ -372,6 +381,17 @@ impl Watcher {
         receiver
     }
 
+    /// Most recent failure, retained even without an error subscriber.
+    ///
+    /// Successful synchronization does not clear this diagnostic.
+    pub fn last_error(&self) -> Option<Arc<WatcherError>> {
+        self.inbox
+            .last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Feed the same classifier/debouncer used by the native backend.
     #[doc(hidden)]
     pub fn inject(&self, event: notify::Result<Event>) {
@@ -405,9 +425,6 @@ impl Watcher {
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| WatcherError::Panicked)?;
         }
-        let mut state = self.inbox.lock();
-        state.subscribers.clear();
-        state.errors.clear();
         Ok(())
     }
 }
@@ -502,11 +519,7 @@ fn run(
                     error: Arc::new(error),
                     dropped_since_last: 0,
                 };
-                state.errors.retain_mut(|subscriber| {
-                    let mut event = failure.clone();
-                    event.dropped_since_last = subscriber.dropped;
-                    subscriber.send(event)
-                });
+                inbox.fail(&mut state, &failure);
             }
         }
     }
@@ -557,16 +570,13 @@ fn classify(location: &Location, path: &Path, kind: EventKind) -> Classification
     if relative.as_os_str().is_empty() {
         return Classification::Unclassifiable;
     }
-    if relative
-        .components()
-        .next()
-        .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
-    {
-        Classification::Ignored
-    } else {
+    let name = relative.to_string_lossy().replace('\\', "/");
+    match name.split('/').next().unwrap_or_default() {
+        first if is_managed_root(first) => Classification::Touched,
+        first if first.eq_ignore_ascii_case(".git") => Classification::Ignored,
         // Tracked unmanaged files affect external state too. Untracked junk
         // costs a status scan but is discarded by the index's clean fast path.
-        Classification::Touched
+        _ => Classification::Touched,
     }
 }
 
