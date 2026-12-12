@@ -1,13 +1,15 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
 //! Profiles, Spaces, List/Field/Item CRUD, and moves use attributed Commits
-//! with tree-diff permission checks. Disposable index projection is available;
-//! history operations and the Context Entry API remain later M1 tickets.
+//! with tree-diff permission checks. Disposable index projection is available,
+//! and Context Entries provide shared memory with TTL. History operations
+//! remain later M1 tickets.
 
 #![forbid(unsafe_code)]
 
 pub mod actor;
 pub mod commit;
+pub mod context;
 mod crud;
 pub mod document;
 pub mod domain;
@@ -30,6 +32,7 @@ pub use actor::{Actor, ActorId, ActorKind, Clock};
 pub use commit::{
     Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,
 };
+pub use context::{ContextEntry, ContextKey};
 pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{GrantLevel, Kind};
 pub use error::Error;
@@ -46,5 +49,5 @@ pub use manifest::{
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
 pub use profile::Profile;
-pub use space::{Space, SpaceInput, SpaceSummary};
+pub use space::{Space, SpaceInput, SpaceSummary, SpaceWriteLock};
 pub use subject::{SubjectContext, render_subject};

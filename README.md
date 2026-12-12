@@ -25,6 +25,7 @@ The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
 The disposable SQLite index supports transactional incremental synchronization,
 rebuilds, dirty-worktree reporting, and presence-only Secret Fields.
+Core Context Entries support shared Read, persisted TTL, and bounded writes.
 
 ## Layout and profiles
 
@@ -43,6 +44,7 @@ rebuilds, dirty-worktree reporting, and presence-only Secret Fields.
 - `mrlstr-core::index`: fixed-schema EAV projections in private Profile state;
   call `Index::after_write` or `sync_space` after each published Commit. Indexed
   reads are trusted storage APIs, not Agent-facing authorization shortcuts.
+- `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
 
 ## Build
 

@@ -45,6 +45,17 @@ pub enum Error {
         /// Conflicting Item ULIDs.
         items: Vec<Ulid>,
     },
+    /// HEAD's branch no longer pointed at the Commit the Writer prepared
+    /// against when it tried to publish, so nothing was published. Objects
+    /// already written are unreachable; HEAD, the index, and the worktree are
+    /// unchanged by this write. `None` is an unborn branch.
+    #[error("HEAD moved during the write: expected {expected:?}, found {actual:?}")]
+    HeadMoved {
+        /// The branch tip read before publication.
+        expected: Option<Oid>,
+        /// The branch tip found at publication.
+        actual: Option<Oid>,
+    },
     /// An unsupported on-disk format cannot be written or migrated.
     #[error("unsupported format {found}; supported format is {supported}")]
     Format {
