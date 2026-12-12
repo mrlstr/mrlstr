@@ -43,7 +43,9 @@ pub struct SpaceSummary {
 ///
 /// Failure can leave an orphan directory, but never a dangling Profile reference.
 /// The whole operation holds the Profile lock, so concurrent creates through
-/// any handle choose distinct slugs and keep every reference.
+/// any handle choose distinct slugs and keep every reference. It takes no
+/// Space write lock: the root Commit goes into a directory this call has just
+/// reserved, which no other core writer can know yet.
 ///
 /// # Errors
 /// Returns [`Error::Permission`] for an Agent before any directory is

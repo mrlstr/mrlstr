@@ -1,7 +1,9 @@
 //! Shared filesystem boundary for unindexed CRUD.
 use crate::{
     Actor, CommitRequest, Error, FileChange, Grant, ItemDocument, Oid, RuleLevel, SubjectContext,
-    WriteResult, Writer, list::List, space::Space,
+    WriteResult, Writer,
+    list::List,
+    space::{Space, SpaceWriteLock},
 };
 use std::{
     fs,
@@ -126,8 +128,49 @@ pub(crate) fn write(path: String, bytes: String) -> FileChange {
     }
 }
 
+/// Proof that the Space write lock is held, with the HEAD read under it.
+///
+/// Every CRUD write acquires one guard before reading the state it bases the
+/// write on and publishes through [`Self::writer`], so the Writer refuses to
+/// publish on any HEAD other than the one the write was prepared against.
+/// Helpers that publish take `&WriteGuard` instead of locking again: a second
+/// lock on the same file from one thread blocks forever.
+pub(crate) struct WriteGuard {
+    _lock: SpaceWriteLock,
+    head: Option<Oid>,
+}
+
+impl WriteGuard {
+    /// Authorize, take the Space write lock, then read HEAD under it.
+    ///
+    /// Authorization comes first so an unbound Grant never waits for, or
+    /// creates, the lock file.
+    pub(crate) fn acquire(space: &Space, actor: &Actor, grant: &Grant) -> Result<Self, Error> {
+        authorize(space, actor, grant)?;
+        let lock = space.lock_writes()?;
+        let repository = crate::commit::open_repository(space)?;
+        let head = match repository.head() {
+            Ok(head) => Some(Oid::from_git(head.peel_to_commit()?.id())?),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { _lock: lock, head })
+    }
+
+    /// A Writer pinned to the HEAD read under the lock.
+    pub(crate) fn writer<'s>(&self, space: &'s Space) -> Writer<'s> {
+        let writer = Writer::new(space);
+        match &self.head {
+            Some(head) => writer.with_expected_head(head.clone()),
+            // An unborn branch is still checked by the Writer's compare-and-swap.
+            None => writer,
+        }
+    }
+}
+
 pub(crate) fn commit<T>(
     space: &Space,
+    guard: &WriteGuard,
     actor: &Actor,
     grant: &Grant,
     subject: &SubjectContext,
@@ -135,7 +178,7 @@ pub(crate) fn commit<T>(
     value: T,
 ) -> Result<WriteResult<T>, Error> {
     let request = CommitRequest::new(subject.op, subject.default_subject()?, changes);
-    let result = Writer::new(space).commit(actor, grant, &request)?;
+    let result = guard.writer(space).commit(actor, grant, &request)?;
     Ok(WriteResult {
         value,
         batch: result.batch,
