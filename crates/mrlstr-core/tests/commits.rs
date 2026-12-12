@@ -486,3 +486,101 @@ fn committed_bytes_ignore_worktree_line_ending_settings() -> TestResult {
     assert_eq!(fs::read(fixture.root().join("context/notes.md"))?, bytes);
     Ok(())
 }
+#[test]
+fn dirty_worktree_prefixes_ignore_ascii_case() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let before = fixture.head()?;
+    fs::create_dir_all(fixture.root().join("Lists"))?;
+    fs::write(fixture.root().join("Lists/stray.txt"), "external\n")?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)), "{result:?}");
+    assert_eq!(fixture.head()?, before);
+    Ok(())
+}
+
+#[test]
+fn requested_path_differing_only_by_case_from_head_is_rejected() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    // An external Commit can track a non-canonical spelling core never writes.
+    let repo = fixture.repo()?;
+    fs::create_dir_all(fixture.root().join("lists/Reading"))?;
+    fs::write(fixture.root().join("lists/Reading/_list.toml"), LIST_TOML)?;
+    let mut index = repo.index()?;
+    index.add_path(std::path::Path::new("lists/Reading/_list.toml"))?;
+    index.write()?;
+    let tree = repo.find_tree(index.write_tree()?)?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let signature = git2::Signature::now("External", "external@example.invalid")?;
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "external",
+        &tree,
+        &[&parent],
+    )?;
+    fixture.assert_clean()?;
+    let before = fixture.head()?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::UpdateListSchema,
+            vec![write("lists/reading/_list.toml", LIST_TOML)],
+        ),
+    );
+    assert!(
+        matches!(&result, Err(Error::Validation(message)) if message.contains("only by case")),
+        "{result:?}"
+    );
+    assert_eq!(fixture.head()?, before);
+    Ok(())
+}
+
+#[test]
+fn unborn_head_accepts_only_an_identical_space_manifest() -> TestResult {
+    let changed = SPACE_TOML.replace("Home", "Away");
+    for (stray, stray_bytes, changes) in [
+        (
+            "_space.toml",
+            SPACE_TOML,
+            vec![write("_space.toml", changed.clone())],
+        ),
+        (
+            "lists/x/_list.toml",
+            LIST_TOML,
+            vec![
+                write("_space.toml", SPACE_TOML),
+                write("lists/x/_list.toml", LIST_TOML),
+            ],
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        mrlstr_core::repository::init(dir.path())?;
+        fs::write(dir.path().join("_space.toml"), SPACE_TOML)?;
+        let target = dir.path().join(stray);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, stray_bytes)?;
+        let space = Space::open(dir.path())?;
+        let result = mrlstr_core::Writer::new(&space).commit(
+            &human(),
+            &human_grant(),
+            &request(Op::InitSpace, changes),
+        );
+        assert!(
+            matches!(result, Err(Error::DirtyWorktree)),
+            "{stray}: {result:?}"
+        );
+        assert!(
+            Repository::open(dir.path())?.head().is_err(),
+            "still unborn"
+        );
+    }
+    Ok(())
+}

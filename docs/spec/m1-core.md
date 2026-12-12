@@ -305,8 +305,8 @@ in the diagnostic. Unlike path restore, inverses can conflict with later edits.
 ### Dirty-worktree rule
 
 Every write requires a clean tracked worktree and Git index, with no untracked
-files inside managed paths. Otherwise return `DirtyWorktree` before staging
-anything. Core stages only the prepared tree diff, checks it, publishes the
+files inside managed paths (compared ASCII-case-insensitively, so `Lists/`
+counts). Otherwise return `DirtyWorktree` before staging anything. Core stages only the prepared tree diff, checks it, publishes the
 Commit, and updates the index; it never sweeps unrelated external edits into
 a Commit. Read/rebuild operations remain available while dirty. Reject no-op
 writes rather than creating empty Commits.

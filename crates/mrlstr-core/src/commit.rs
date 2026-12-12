@@ -16,14 +16,16 @@
 //! - (b) Dirty-worktree rule: tracked worktree and index must equal HEAD, no
 //!   operation (merge, rebase) may be in progress, and no untracked file may
 //!   exist under `lists/`, `context/`, or at `_space.toml`, else
-//!   [`Error::DirtyWorktree`]. Untracked files elsewhere are left alone. Before
-//!   the first Commit only, an untracked file whose bytes equal the prepared
-//!   write for that path is accepted, because a Space cannot be opened without
-//!   `_space.toml` on disk.
+//!   [`Error::DirtyWorktree`]. These prefixes compare ASCII-case-insensitively
+//!   on every platform, because case-insensitive filesystems alias `Lists/`
+//!   to `lists/`. Untracked files elsewhere are left alone. Before the first
+//!   Commit only, an untracked `_space.toml` whose bytes equal the prepared
+//!   write is accepted, because a Space cannot be opened without it on disk.
 //! - (c) Path validation: each path must be `_space.toml`,
 //!   `lists/<slug>/_list.toml`, `lists/<slug>/items/<ULID>.md`, or
 //!   `context/<key>.md`; no path may repeat; deleted and renamed sources must
-//!   exist in HEAD; no existing worktree component may be a symlink.
+//!   exist in HEAD; no path may differ only by case from a path in HEAD; no
+//!   existing worktree component may be a symlink.
 //! - (c2) Permission pre-check: the Grant is checked against the changes the
 //!   request implies (a write of bytes identical to HEAD implies none), before
 //!   any object is written. Every path of the actual diff comes from this set,
@@ -40,7 +42,9 @@
 //!   one blank line, and the three trailers. HEAD's branch is updated only if it
 //!   still points at the parent read in (d) (libgit2 compares the tip).
 //! - (i) Worktree: changed files are written or removed and the same paths are
-//!   refreshed in the repository index, so worktree and index equal HEAD.
+//!   refreshed in the repository index, so worktree and index equal HEAD. The
+//!   symlink check is repeated immediately before each write or removal, so a
+//!   symlink created after (c) is never followed.
 //! - (j) The result carries the Batch and the 64-hex Commit OID.
 //!
 //! A failure in (i) happens after publication: the Commit exists and the
@@ -48,7 +52,7 @@
 //! dirty-worktree rule enforces.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -74,6 +78,7 @@ const TRAILER_ACTOR: &str = "MrLstr-Actor";
 const TRAILER_BATCH: &str = "MrLstr-Batch";
 const TRAILER_OP: &str = "MrLstr-Op";
 const FILE_MODE: u32 = 0o100_644;
+const SPACE_MANIFEST: &str = "_space.toml";
 
 /// Largest byte count one [`FileChange`] may carry: 1 MiB.
 pub const MAX_CHANGE_BYTES: usize = 1 << 20;
@@ -499,6 +504,7 @@ impl<'a> Writer<'a> {
 
         // (c) path validation
         validate_changes(root, head_tree.as_ref(), &request.changes)?;
+        reject_case_aliases(&repository, head_tree.as_ref(), &request.changes)?;
 
         // (c2) fail early, before any object is written
         grant.check(&requested_changes(head_tree.as_ref(), &request.changes)?)?;
@@ -536,13 +542,14 @@ impl<'a> Writer<'a> {
         )?;
 
         // (i) worktree and index follow HEAD
-        update_worktree(&repository, root, &candidate, &changes)?;
+        let oid = Oid::from_git(oid)?;
+        update_worktree(&repository, root, &candidate, &changes, &oid)?;
 
         // (j)
         Ok(WriteResult {
             value: changes,
             batch: request.batch,
-            commits: vec![Oid::from_git(oid)?],
+            commits: vec![oid],
         })
     }
 }
@@ -619,7 +626,11 @@ fn open_repository(space: &Space) -> Result<Repository, Error> {
 }
 
 fn is_managed(path: &str) -> bool {
-    path == "_space.toml" || path.starts_with("lists/") || path.starts_with("context/")
+    let starts_with = |prefix: &str| {
+        path.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    path.eq_ignore_ascii_case(SPACE_MANIFEST) || starts_with("lists/") || starts_with("context/")
 }
 
 fn ensure_clean(
@@ -644,7 +655,9 @@ fn ensure_clean(
         let path = std::str::from_utf8(entry.path_bytes()).map_err(|_| Error::DirtyWorktree)?;
         // An untracked .gitignore must not hide files the Writer would overwrite.
         if status == Status::WT_NEW || status == Status::IGNORED {
-            if is_managed(path) && !(unborn && prepared_equals_disk(root, path, changes)) {
+            let first_manifest =
+                unborn && path == SPACE_MANIFEST && prepared_equals_disk(root, path, changes);
+            if is_managed(path) && !first_manifest {
                 return Err(Error::DirtyWorktree);
             }
         } else if !status.is_empty() {
@@ -760,6 +773,74 @@ fn ensure_no_symlink(root: &Path, path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reject requested paths that differ only by case from a path in HEAD: on a
+/// case-insensitive filesystem both would name one worktree file.
+fn reject_case_aliases(
+    repository: &Repository,
+    head: Option<&Tree<'_>>,
+    changes: &[FileChange],
+) -> Result<(), Error> {
+    let Some(head) = head else {
+        return Ok(());
+    };
+    let mut listings: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for change in changes {
+        let paths = match change {
+            FileChange::Write { path, .. } | FileChange::Delete { path } => [Some(path), None],
+            FileChange::Rename { from, to, .. } => [Some(from), Some(to)],
+        };
+        for path in paths.into_iter().flatten() {
+            let mut directory = String::new();
+            for part in path.split('/') {
+                if !listings.contains_key(&directory) {
+                    let listing = directory_listing(repository, head, &directory)?;
+                    listings.insert(directory.clone(), listing);
+                }
+                let Some(existing) = listings
+                    .get(&directory)
+                    .and_then(|listing| listing.get(&part.to_ascii_lowercase()))
+                else {
+                    break;
+                };
+                if existing.as_str() != part {
+                    return Err(Error::Validation(format!(
+                        "path {path:?} differs only by case from a tracked path"
+                    )));
+                }
+                if !directory.is_empty() {
+                    directory.push('/');
+                }
+                directory.push_str(part);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lowercased name to actual name for one directory of a tree.
+fn directory_listing(
+    repository: &Repository,
+    head: &Tree<'_>,
+    directory: &str,
+) -> Result<HashMap<String, String>, Error> {
+    let names = |tree: &Tree<'_>| {
+        tree.iter()
+            .filter_map(|entry| entry.name().ok().map(str::to_owned))
+            .map(|name| (name.to_ascii_lowercase(), name))
+            .collect()
+    };
+    if directory.is_empty() {
+        return Ok(names(head));
+    }
+    let Ok(entry) = head.get_path(Path::new(directory)) else {
+        return Ok(HashMap::new());
+    };
+    match entry.to_object(repository)?.into_tree() {
+        Ok(tree) => Ok(names(&tree)),
+        Err(_) => Ok(HashMap::new()),
+    }
+}
+
 fn candidate_tree(
     repository: &Repository,
     head: Option<&Tree<'_>>,
@@ -850,14 +931,25 @@ fn update_worktree(
     root: &Path,
     tree: &Tree<'_>,
     changes: &[PathChange],
+    published: &Oid,
 ) -> Result<(), Error> {
+    // A symlink may appear after (c); never follow one into another location.
+    let recheck = |path: &str| {
+        ensure_no_symlink(root, path).map_err(|error| {
+            Error::Validation(format!(
+                "commit {published} was published but the worktree was not updated: {error}"
+            ))
+        })
+    };
     let mut index = repository.index()?;
     for change in changes {
         if let ChangeKind::Renamed { from } = &change.kind {
+            recheck(from)?;
             remove_file(root, from)?;
             index.remove_path(Path::new(from))?;
         }
         if change.kind == ChangeKind::Deleted {
+            recheck(&change.path)?;
             remove_file(root, &change.path)?;
             index.remove_path(Path::new(&change.path))?;
             continue;
@@ -865,6 +957,7 @@ fn update_worktree(
         let id = tree.get_path(Path::new(&change.path))?.id();
         let blob = repository.find_blob(id)?;
         let target = worktree_path(root, &change.path);
+        recheck(&change.path)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -900,4 +993,78 @@ fn remove_file(root: &Path, path: &str) -> Result<(), Error> {
         directory = current.parent();
     }
     Ok(())
+}
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        // Junctions need no privilege and are name-surrogate reparse points,
+        // which std reports as symlinks.
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()?
+                .status;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("mklink /J failed"))
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_update_rechecks_symlinks_before_writing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        crate::repository::init(dir.path())?;
+        let repository = Repository::open(dir.path())?;
+        let path = "lists/reading/items/01ARZ3NDEKTSV4RRFFQ69G5FAY.md";
+        let tree = candidate_tree(
+            &repository,
+            None,
+            &[FileChange::Write {
+                path: path.into(),
+                bytes: b"x\n".to_vec(),
+            }],
+        )?;
+        let tree = repository.find_tree(tree)?;
+        // Simulates a symlink created between path validation and publication.
+        fs::create_dir(dir.path().join("lists"))?;
+        link_dir(outside.path(), &dir.path().join("lists").join("reading"))?;
+        let published = Oid::parse(&"a".repeat(Oid::HEX_LEN))?;
+        let result = update_worktree(
+            &repository,
+            dir.path(),
+            &tree,
+            &[PathChange {
+                path: path.into(),
+                kind: ChangeKind::Added,
+            }],
+            &published,
+        );
+        assert!(
+            matches!(&result, Err(Error::Validation(message))
+                if message.contains("was published but the worktree was not updated")),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_dir(outside.path())?.count(),
+            0,
+            "nothing was written through the link"
+        );
+        Ok(())
+    }
 }
