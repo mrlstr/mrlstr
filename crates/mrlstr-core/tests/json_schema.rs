@@ -224,6 +224,65 @@ fn validate_markdown_serializer_output() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn core_and_schema_reject_unicode_blank_titles() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(LIST)?;
+    let input = "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"01ARZ3NDEKTSV4RRFFQ69G5FAY\"\nsort: \"a0\"\ntitle: \"Title\"\n---\n";
+    let mut item = ItemDocument::parse(input, &list)?;
+    let mut value = front_matter_json(input)?;
+    let schema = validator("item")?;
+    for blank in [
+        "",
+        " \t",
+        "\u{85}",
+        "\u{a0}",
+        "\u{1680}",
+        "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+        "\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{202f}",
+        "\u{205f}",
+        "\u{3000}",
+        "\u{feff}",
+        " \u{85}\u{feff}\u{200b}",
+    ] {
+        item.title = blank.into();
+        value["title"] = json!(blank);
+        assert!(!schema.is_valid(&value), "{blank:?}");
+        assert!(
+            matches!(
+                item.to_markdown(&list),
+                Err(mrlstr_core::Error::Validation(_))
+            ),
+            "{blank:?}"
+        );
+        let input = input.replace("\"Title\"", &serde_json::to_string(blank)?);
+        assert!(
+            matches!(
+                ItemDocument::parse(&input, &list),
+                Err(mrlstr_core::Error::Validation(_))
+            ),
+            "{blank:?}"
+        );
+        let mut invalid_list = list.clone();
+        invalid_list.fields[0].name = blank.into();
+        assert!(invalid_list.validate().is_err(), "field: {blank:?}");
+        let mut profile = ProfileManifest::parse(PROFILE)?;
+        profile.author.name = blank.into();
+        assert!(profile.validate().is_err(), "author: {blank:?}");
+    }
+    for title in ["\u{feff}Title\u{85}", "\u{200b}東京\u{200d}"] {
+        item.title = title.into();
+        value["title"] = json!(title);
+        assert!(schema.is_valid(&value));
+        assert_eq!(ItemDocument::parse(&item.to_markdown(&list)?, &list)?, item);
+    }
+    Ok(())
+}
+
+#[test]
 fn schema_engine_enforces_date_time_formats() -> Result<(), Box<dyn Error>> {
     // The List manifest has no date-time properties; independently prove that
     // the engine configuration used by later Item/Context fixtures checks them.

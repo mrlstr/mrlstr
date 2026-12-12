@@ -387,7 +387,7 @@ pub fn validate_field_key(key: &str) -> Result<(), Error> {
 /// # Errors
 /// Rejects blank subjects, CR/LF/NUL, malformed braces, and unknown placeholders.
 pub fn validate_commit_template(template: &str) -> Result<(), Error> {
-    if template.trim().is_empty() || template.contains(['\r', '\n', '\0']) {
+    if is_blank(template) || template.contains(['\r', '\n', '\0']) {
         return Err(Error::Validation(
             "commit template must be a nonempty single-line subject".into(),
         ));
@@ -421,8 +421,14 @@ pub(crate) fn writable_format(found: u32) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn is_blank(value: &str) -> bool {
+    value.chars().all(|character| {
+        character.is_whitespace() || matches!(character, '\u{feff}' | '\u{200b}'..='\u{200d}')
+    })
+}
+
 fn nonempty(value: &str, name: &str) -> Result<(), Error> {
-    if value.trim().is_empty() {
+    if is_blank(value) {
         return Err(Error::Validation(format!("{name} must not be empty")));
     }
     Ok(())

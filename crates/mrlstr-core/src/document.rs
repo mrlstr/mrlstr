@@ -57,7 +57,7 @@ pub enum FieldValue {
 pub struct ItemDocument {
     /// Stable Item ULID; the storage caller must check it against the filename.
     pub id: Ulid,
-    /// Mandatory title, nonempty after trimming; original whitespace is retained.
+    /// Mandatory nonblank title; whitespace, BOM, and zero-width-only text is rejected.
     pub title: String,
     /// Applicable only to Checklist until the opt-in format key is specified.
     pub done: Option<bool>,
@@ -125,7 +125,7 @@ impl ItemDocument {
     /// unknown/reserved keys, mismatched types, and plaintext Secret Fields.
     pub fn validate(&self, list: &ListManifest) -> Result<(), Error> {
         list.validate()?;
-        if self.title.trim().is_empty() {
+        if manifest::is_blank(&self.title) {
             return Err(invalid("title must not be empty"));
         }
         if self.sort.is_empty() || !self.sort.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
