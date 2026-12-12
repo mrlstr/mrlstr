@@ -58,6 +58,8 @@ pub struct SyncReport {
     pub dirty_worktree: bool,
     /// Sorted paths currently different from HEAD.
     pub external_changes: Vec<String>,
+    /// Sorted unknown filenames skipped during dirty-worktree capture.
+    pub ignored: Vec<String>,
 }
 
 /// Named logical columns of an indexed row; IDs and OIDs retain their text spelling.
@@ -330,6 +332,7 @@ impl Index {
                     mode,
                     dirty_worktree: false,
                     external_changes,
+                    ignored: Vec::new(),
                 });
             }
             let source = Source::capture(&repository, space, captured, dirty)?;
@@ -370,6 +373,7 @@ impl Index {
                 mode,
                 dirty_worktree: dirty,
                 external_changes,
+                ignored: source.ignored,
             });
         }
         Err(Error::Validation("head moved during rebuild".into()))
@@ -651,6 +655,7 @@ enum Content {
 #[derive(Debug, PartialEq, Eq)]
 struct Source {
     files: BTreeMap<String, Content>,
+    ignored: Vec<String>,
 }
 
 impl Source {
@@ -661,15 +666,17 @@ impl Source {
         dirty: bool,
     ) -> Result<Self, Error> {
         let mut files = BTreeMap::new();
+        let mut ignored = Vec::new();
         if dirty {
-            walk_current(space.root(), "", &mut files)?;
+            walk_current(space.root(), "", &mut files, &mut ignored)?;
+            ignored.sort();
         } else if let Some(head) = head {
             walk_tree(repo, &repo.find_commit(head)?.tree()?, "", &mut files)?;
         }
         for path in files.keys() {
             validate_path(path).map_err(|source| parse_error(path, source))?;
         }
-        Ok(Self { files })
+        Ok(Self { files, ignored })
     }
 
     fn read(&self, repo: &Repository, path: &str) -> Result<(String, String), Error> {
@@ -725,6 +732,7 @@ fn walk_current(
     root: &Path,
     prefix: &str,
     files: &mut BTreeMap<String, Content>,
+    ignored: &mut Vec<String>,
 ) -> Result<(), Error> {
     let directory = if prefix.is_empty() {
         root.to_path_buf()
@@ -744,9 +752,13 @@ fn walk_current(
         let path = crud::path(root, &relative)?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            walk_current(root, &format!("{relative}/"), files)?;
+            walk_current(root, &format!("{relative}/"), files, ignored)?;
         } else if kind.is_file() {
-            files.insert(relative, Content::Current(std::fs::read(path)?));
+            if validate_path(&relative).is_ok() {
+                files.insert(relative, Content::Current(std::fs::read(path)?));
+            } else {
+                ignored.push(relative);
+            }
         } else {
             return Err(parse_error(
                 &relative,
