@@ -49,9 +49,45 @@ impl List {
     }
 }
 
-/// Read Lists from their authoritative manifests in slug order.
+/// Read the Lists whose manifests the Grant can read, in slug order.
+///
+/// Lists whose `_list.toml` is below Read are omitted rather than reported, so
+/// the result reveals nothing about denied paths.
 pub fn all(space: &Space, actor: &Actor, grant: &Grant) -> Result<Vec<List>, Error> {
     crud::authorize(space, actor, grant)?;
+    let mut readable = vec![];
+    for list in manifests(space)? {
+        if crud::readable(grant, &list.manifest_path())? {
+            readable.push(list);
+        }
+    }
+    Ok(readable)
+}
+
+/// Resolve a List by ULID, never by its mutable name.
+pub fn get(space: &Space, id: Ulid, actor: &Actor, grant: &Grant) -> Result<List, Error> {
+    let list = resolve(space, id, actor, grant)?;
+    crud::require_read(grant, &list.manifest_path())?;
+    Ok(list)
+}
+
+/// Find a List for an operation authorized elsewhere: by the Writer on the
+/// actual diff for writes, or by Item path rules for Item reads.
+pub(crate) fn resolve(
+    space: &Space,
+    id: Ulid,
+    actor: &Actor,
+    grant: &Grant,
+) -> Result<List, Error> {
+    crud::authorize(space, actor, grant)?;
+    manifests(space)?
+        .into_iter()
+        .find(|list| list.manifest.id == id)
+        .ok_or(Error::NotFound)
+}
+
+/// Every List in the Space, unfiltered by path rules.
+pub(crate) fn manifests(space: &Space) -> Result<Vec<List>, Error> {
     let mut lists = vec![];
     let mut ids = std::collections::HashSet::new();
     for slug in crud::entries(space.root(), "lists")? {
@@ -69,14 +105,6 @@ pub fn all(space: &Space, actor: &Actor, grant: &Grant) -> Result<Vec<List>, Err
         lists.push(List { manifest, slug });
     }
     Ok(lists)
-}
-
-/// Resolve a List by ULID, never by its mutable name.
-pub fn get(space: &Space, id: Ulid, actor: &Actor, grant: &Grant) -> Result<List, Error> {
-    all(space, actor, grant)?
-        .into_iter()
-        .find(|list| list.manifest.id == id)
-        .ok_or(Error::NotFound)
 }
 
 /// Create one List and its Fields in one Commit.
@@ -126,7 +154,7 @@ pub fn update_schema(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<List>, Error> {
-    let old = get(space, id, actor, grant)?;
+    let old = resolve(space, id, actor, grant)?;
     let mut next = old.clone();
     if let Some(name) = schema.name {
         next.manifest.name = name;
@@ -187,7 +215,7 @@ pub fn rename(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<List>, Error> {
-    let old = get(space, id, actor, grant)?;
+    let old = resolve(space, id, actor, grant)?;
     let used = crud::entries(space.root(), "lists")?;
     let refs: Vec<_> = used
         .iter()
@@ -232,7 +260,7 @@ pub fn delete(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<()>, Error> {
-    let list = get(space, id, actor, grant)?;
+    let list = resolve(space, id, actor, grant)?;
     let mut changes = vec![FileChange::Delete {
         path: list.manifest_path(),
     }];

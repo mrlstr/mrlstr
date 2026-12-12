@@ -80,10 +80,19 @@ pub struct MoveResult {
     pub failure: Option<Box<Error>>,
 }
 
-/// Read all Items ordered by sort key, then ULID for deterministic ties.
+/// Read the Items the Grant can read, ordered by sort key, then ULID for ties.
+///
+/// Each Item is checked by its own path, so Items stay listable when the
+/// List manifest is denied; Items below Read are omitted.
 pub fn all(space: &Space, list_id: Ulid, actor: &Actor, grant: &Grant) -> Result<Vec<Item>, Error> {
-    let list = list::get(space, list_id, actor, grant)?;
-    list::documents(space, &list)
+    let list = list::resolve(space, list_id, actor, grant)?;
+    let mut items = vec![];
+    for item in list::documents(space, &list)? {
+        if crud::readable(grant, &list.item_path(item.id))? {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 /// Read one Item and verify its filename identity.
@@ -94,7 +103,8 @@ pub fn get(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<Item, Error> {
-    let list = list::get(space, list_id, actor, grant)?;
+    let list = list::resolve(space, list_id, actor, grant)?;
+    crud::require_read(grant, &list.item_path(id))?;
     read(space, &list, id)
 }
 
@@ -131,7 +141,7 @@ pub fn add_with_clock(
     grant: &Grant,
     clock: Clock,
 ) -> Result<WriteResult<Vec<Item>>, Error> {
-    let list = list::get(space, list_id, actor, grant)?;
+    let list = list::resolve(space, list_id, actor, grant)?;
     let existing = list::documents(space, &list)?;
     let mut previous_key = existing.last().map(|item| item.sort.clone());
     let signature = actor.signature(clock)?;
@@ -181,7 +191,7 @@ pub fn update(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<Vec<Item>>, Error> {
-    let list = list::get(space, list_id, actor, grant)?;
+    let list = list::resolve(space, list_id, actor, grant)?;
     let mut changes = vec![];
     let mut items = vec![];
     let mut seen = HashSet::new();
@@ -238,7 +248,7 @@ pub fn delete(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<()>, Error> {
-    let list = list::get(space, list_id, actor, grant)?;
+    let list = list::resolve(space, list_id, actor, grant)?;
     let mut changes = vec![];
     for id in ids {
         read(space, &list, *id)?;
@@ -294,19 +304,19 @@ pub fn move_to(
     };
     let source_grant = find_grant(from.space_id)?;
     let target_grant = find_grant(to.space_id)?;
-    let source = space::open(profile, from.space_id, actor)?;
-    let target = space::open(profile, to.space_id, actor)?;
+    let source = space::open(profile, from.space_id, actor, Some(source_grant))?;
+    let target = space::open(profile, to.space_id, actor, Some(target_grant))?;
     source.ensure_writable()?;
     target.ensure_writable()?;
-    let source_list = list::get(&source, from.list_id, actor, source_grant)?;
-    let target_list = list::get(&target, to.list_id, actor, target_grant)?;
+    let source_list = list::resolve(&source, from.list_id, actor, source_grant)?;
+    let target_list = list::resolve(&target, to.list_id, actor, target_grant)?;
     let mut seen = HashSet::new();
     for id in ids {
         if !seen.insert(*id) {
             return Err(Error::Validation("duplicate Item ULID in move".into()));
         }
     }
-    for list in list::all(&target, actor, target_grant)? {
+    for list in list::manifests(&target)? {
         if from.space_id == to.space_id && list.manifest.id == from.list_id {
             continue;
         }

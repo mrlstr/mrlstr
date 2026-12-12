@@ -24,6 +24,23 @@ pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(
     Ok(())
 }
 
+/// Whether the Grant's path rules allow reading one repository-relative path.
+pub(crate) fn readable(grant: &Grant, path: &str) -> Result<bool, Error> {
+    Ok(grant.level_for(path)? >= RuleLevel::Read)
+}
+
+/// Deny a read below [`RuleLevel::Read`] with the same shape a denied write uses.
+pub(crate) fn require_read(grant: &Grant, path: &str) -> Result<(), Error> {
+    let level = grant.level_for(path)?;
+    if level < RuleLevel::Read {
+        return Err(Error::Permission {
+            path: path.to_owned(),
+            level,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn path(root: &Path, relative: &str) -> Result<PathBuf, Error> {
     let mut path = root.to_path_buf();
     for component in relative.split('/') {

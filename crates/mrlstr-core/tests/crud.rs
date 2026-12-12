@@ -468,8 +468,8 @@ fn profile_create_open_and_space_creation() -> TestResult {
     let created = space::create(&mut profile, input(), &actor)?;
     let id = created.value.id().ok_or("space id")?;
     assert_eq!(created.commits.len(), 1);
-    assert_eq!(space::open(&profile, id, &actor)?.id(), Some(id));
-    assert_eq!(space::list(&profile, &actor)?[0].slug, "home");
+    assert_eq!(space::open(&profile, id, &actor, None)?.id(), Some(id));
+    assert_eq!(space::list(&profile, &actor, &[])?[0].slug, "home");
     Grant::implicit_human(id, actor.identity())?;
     let reopened = profile::open(&path, &actor)?;
     assert_eq!(reopened.manifest().spaces.len(), 1);
@@ -519,5 +519,164 @@ fn failed_profile_registration_reports_the_published_orphan_space() -> TestResul
         2,
         "failed atomic save cleans temporary file"
     );
+    Ok(())
+}
+
+const PRIVATE_LIST: &str =
+    "format = 1\nid = \"01ARZ3NDEKTSV4RRFFQ69G5FB0\"\nkind = \"checklist\"\nname = \"Private\"\n";
+const PRIVATE_ITEM: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+
+/// Fixture with `lists/reading` (one Item) and `lists/private` (one Item).
+fn two_lists() -> TestResult<common::Fixture> {
+    let fixture = common::Fixture::with_list()?;
+    let item = String::from_utf8(common::item("Hidden"))?.replace(common::ITEM_ID, PRIVATE_ITEM);
+    fixture.writer().commit(
+        &common::human(),
+        &common::human_grant(),
+        &common::request(
+            mrlstr_core::Op::CreateList,
+            vec![
+                common::write("lists/private/_list.toml", PRIVATE_LIST),
+                common::write(&format!("lists/private/items/{PRIVATE_ITEM}.md"), item),
+            ],
+        ),
+    )?;
+    Ok(fixture)
+}
+
+fn agent_rules(rules: Vec<mrlstr_core::PathRule>) -> TestResult<Grant> {
+    Ok(Grant::new(
+        common::space_id(),
+        agent().identity(),
+        mrlstr_core::GrantLevel::Read,
+        rules,
+        false,
+    )?)
+}
+
+#[test]
+fn reads_apply_grant_path_rules() -> TestResult {
+    use mrlstr_core::{PathRule, RuleLevel, item, list};
+    let fixture = two_lists()?;
+    let reading = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    let private = mrlstr_core::ListManifest::parse(PRIVATE_LIST)?.id;
+    let hidden: ulid::Ulid = PRIVATE_ITEM.parse()?;
+    let grant = agent_rules(vec![
+        PathRule::new("lists/**", RuleLevel::Read),
+        PathRule::new("lists/private/**", RuleLevel::None),
+    ])?;
+    let slugs: Vec<_> = list::all(&fixture.space, &agent(), &grant)?
+        .into_iter()
+        .map(|list| list.slug)
+        .collect();
+    assert_eq!(slugs, ["reading"]);
+    assert!(matches!(
+        list::get(&fixture.space, private, &agent(), &grant),
+        Err(Error::Permission { path, level: RuleLevel::None }) if path == "lists/private/_list.toml"
+    ));
+    assert_eq!(item::all(&fixture.space, private, &agent(), &grant)?, []);
+    assert!(matches!(
+        item::get(&fixture.space, private, hidden, &agent(), &grant),
+        Err(Error::Permission { path, level: RuleLevel::None })
+            if path == format!("lists/private/items/{PRIVATE_ITEM}.md")
+    ));
+    assert_eq!(
+        item::all(&fixture.space, reading, &agent(), &grant)?.len(),
+        1
+    );
+
+    let items_only = agent_rules(vec![
+        PathRule::new("lists/**", RuleLevel::Read),
+        PathRule::new("lists/reading/_list.toml", RuleLevel::None),
+    ])?;
+    assert!(matches!(
+        list::get(&fixture.space, reading, &agent(), &items_only),
+        Err(Error::Permission { path, .. }) if path == "lists/reading/_list.toml"
+    ));
+    let slugs: Vec<_> = list::all(&fixture.space, &agent(), &items_only)?
+        .into_iter()
+        .map(|list| list.slug)
+        .collect();
+    assert_eq!(slugs, ["private"]);
+    assert_eq!(
+        item::all(&fixture.space, reading, &agent(), &items_only)?.len(),
+        1
+    );
+    let id = common::ITEM_ID.parse()?;
+    assert_eq!(
+        item::get(&fixture.space, reading, id, &agent(), &items_only)?.id,
+        id
+    );
+
+    let human = common::human_grant();
+    assert_eq!(
+        list::all(&fixture.space, &common::human(), &human)?.len(),
+        2
+    );
+    assert_eq!(
+        item::get(&fixture.space, private, hidden, &common::human(), &human)?.id,
+        hidden
+    );
+    fixture.assert_clean()
+}
+
+#[test]
+fn agent_space_discovery_requires_a_bound_grant() -> TestResult {
+    use mrlstr_core::{GrantLevel, RuleLevel};
+    let dir = tempfile::tempdir()?;
+    let mut profile = profile::create(
+        dir.path(),
+        Author {
+            name: "Alex".into(),
+            email: "alex@laptop".into(),
+        },
+    )?;
+    let human = Actor::human(profile.manifest());
+    let input = |name: &str| SpaceInput {
+        name: name.into(),
+        icon: String::new(),
+        color: String::new(),
+        confirm_deletes: true,
+    };
+    let a = space::create(&mut profile, input("A"), &human)?
+        .value
+        .id()
+        .ok_or("id")?;
+    let b = space::create(&mut profile, input("B"), &human)?
+        .value
+        .id()
+        .ok_or("id")?;
+    let granted = Grant::default_rules(a, agent().identity(), GrantLevel::Read);
+    let other_actor = Grant::default_rules(
+        b,
+        mrlstr_core::ActorId::new(mrlstr_core::ActorKind::Agent, ulid::Ulid::generate()),
+        GrantLevel::Read,
+    );
+    let ids: Vec<_> = space::list(&profile, &agent(), &[granted.clone(), other_actor.clone()])?
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    assert_eq!(ids, [a]);
+    assert_eq!(space::list(&profile, &human, &[])?.len(), 2);
+    assert_eq!(
+        space::open(&profile, a, &agent(), Some(&granted))?.id(),
+        Some(a)
+    );
+    let denied = |result: Result<mrlstr_core::Space, Error>| matches!(result, Err(Error::Permission { path, level: RuleLevel::None }) if path.is_empty());
+    assert!(denied(space::open(&profile, b, &agent(), Some(&granted))));
+    assert!(denied(space::open(
+        &profile,
+        b,
+        &agent(),
+        Some(&other_actor)
+    )));
+    assert!(denied(space::open(&profile, a, &agent(), None)));
+    assert!(denied(space::open(
+        &profile,
+        ulid::Ulid::generate(),
+        &agent(),
+        None
+    )));
+    assert_eq!(space::open(&profile, b, &human, None)?.id(), Some(b));
     Ok(())
 }

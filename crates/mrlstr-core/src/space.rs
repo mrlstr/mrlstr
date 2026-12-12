@@ -95,11 +95,31 @@ pub fn create(
 }
 
 /// Find a Space by manifest ULID rather than its mutable slug.
+///
+/// A human Actor may open any Space of its Profile and passes `None`. An
+/// Agent's handle is only opened on a granted repository (ADR 0004), so an
+/// Agent must present a Grant bound to itself and to `id`; that check runs
+/// before any Space is scanned, so a denial does not reveal whether `id` exists.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path and level `none` for an
+/// Agent without a matching Grant, [`Error::NotFound`] if no registered Space
+/// has `id`, and [`Error::Validation`], [`Error::Format`], repository, or
+/// filesystem errors for invalid Profile paths or Space repositories.
 pub fn open(
     profile: &crate::profile::Profile,
     id: ulid::Ulid,
-    _actor: &crate::Actor,
+    actor: &crate::Actor,
+    grant: Option<&crate::Grant>,
 ) -> Result<Space, Error> {
+    if actor.identity().kind() == crate::ActorKind::Agent
+        && !grant.is_some_and(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
+    {
+        return Err(Error::Permission {
+            path: String::new(),
+            level: crate::RuleLevel::None,
+        });
+    }
     profile.manifest().validate_paths(&profile.paths().data)?;
     for reference in &profile.manifest().spaces {
         let space = Space::open(&profile.paths().data.join(&reference.path))?;
@@ -117,27 +137,42 @@ pub fn open(
     Err(Error::NotFound)
 }
 
-/// Discover Profile Spaces; content reads still require an Actor-bound Grant.
+/// Discover the Profile Spaces the Actor may open.
+///
+/// A human Actor sees every Space. An Agent sees only Spaces named by a Grant
+/// bound to that Agent; Grants bound to other Actors are ignored.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for invalid Profile paths, [`Error::Format`]
+/// for a future-format Space, [`Error::NotFound`] if a Space has no readable
+/// id, and repository or filesystem errors for unreadable Spaces.
 pub fn list(
     profile: &crate::profile::Profile,
-    _actor: &crate::Actor,
+    actor: &crate::Actor,
+    grants: &[crate::Grant],
 ) -> Result<Vec<SpaceSummary>, Error> {
     profile.manifest().validate_paths(&profile.paths().data)?;
-    profile
-        .manifest()
-        .spaces
-        .iter()
-        .map(|reference| {
-            let space = Space::open(&profile.paths().data.join(&reference.path))?;
-            space.state().ensure_writable()?;
-            let id = space.id().ok_or(Error::NotFound)?;
-            Ok(SpaceSummary {
+    let human = actor.identity().kind() == crate::ActorKind::Human;
+    let granted = |id: ulid::Ulid| {
+        human
+            || grants
+                .iter()
+                .any(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
+    };
+    let mut summaries = vec![];
+    for reference in &profile.manifest().spaces {
+        let space = Space::open(&profile.paths().data.join(&reference.path))?;
+        space.state().ensure_writable()?;
+        let id = space.id().ok_or(Error::NotFound)?;
+        if granted(id) {
+            summaries.push(SpaceSummary {
                 id,
                 name: reference.name.clone(),
                 slug: reference.slug.clone(),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(summaries)
 }
 
 /// An opened SHA-256 Space repository with immutable format state.
