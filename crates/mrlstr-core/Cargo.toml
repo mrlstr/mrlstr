@@ -15,10 +15,11 @@ ulid.workspace = true
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+jiff.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-serde_json.workspace = true
 jsonschema.workspace = true
 
 [lints]

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod document;
 pub mod domain;
 pub mod error;
 pub mod format;
@@ -15,6 +16,7 @@ pub mod repository;
 pub mod slug;
 pub mod space;
 
+pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{Grant, GrantLevel, Item, Kind, List, Space};
 pub use error::Error;
 pub use format::FormatState;

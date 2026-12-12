@@ -2,7 +2,9 @@
 
 use std::{error::Error, fs, path::Path};
 
-use mrlstr_core::{ListManifest, ProfileManifest, SpaceManifest};
+use mrlstr_core::{
+    ContextEntryDocument, ItemDocument, ListManifest, ProfileManifest, SpaceManifest,
+};
 use serde_json::{Value, json};
 
 const LIST: &str = r#"format = 1
@@ -121,6 +123,161 @@ fn json_schema_serializer_output() -> Result<(), Box<dyn Error>> {
         invalid["id"] = json!(id);
         assert!(!validator.is_valid(&invalid));
         assert!(ListManifest::parse(&LIST.replace("01ARZ3NDEKTSV4RRFFQ69G5FAX", id)).is_err());
+    }
+    validate_markdown_serializer_output()?;
+    Ok(())
+}
+
+// Independently decode the emitter's JSON-compatible flat YAML into schema JSON.
+fn front_matter_json(output: &str) -> Result<Value, Box<dyn Error>> {
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("---"));
+    let mut object = serde_json::Map::new();
+    for line in lines {
+        if line == "---" {
+            return Ok(Value::Object(object));
+        }
+        let (key, value) = line
+            .split_once(": ")
+            .ok_or("invalid emitted front matter")?;
+        assert!(
+            object
+                .insert(key.into(), serde_json::from_str(value)?)
+                .is_none()
+        );
+    }
+    Err("missing emitted delimiter".into())
+}
+
+fn validate_markdown_serializer_output() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(LIST)?;
+    let item = ItemDocument::parse(
+        "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"01ARZ3NDEKTSV4RRFFQ69G5FAY\"\nparent: \"01ARZ3NDEKTSV4RRFFQ69G5FAZ\"\nsort: \"a0\"\nstatus: \"new\"\ntitle: \"Read the next chapter\"\n---\nNotes.\n",
+        &list,
+    )?;
+    let context = ContextEntryDocument::parse(
+        "reading-notes",
+        "---\nauthor: \"agent:01ARZ3NDEKTSV4RRFFQ69G5FAV\"\nexpires: \"2026-12-18T09:00:00Z\"\nupdated: \"2026-12-11T09:00:00Z\"\n---\nContinue next session.\n",
+    )?;
+    for (name, output) in [
+        ("item", item.to_markdown(&list)?),
+        ("context-entry", context.to_markdown()?),
+    ] {
+        let value = front_matter_json(&output)?;
+        let schema = validator(name)?;
+        assert!(
+            schema.is_valid(&value),
+            "{name}: {:?}",
+            schema.iter_errors(&value).collect::<Vec<_>>()
+        );
+        for key in if name == "item" {
+            vec!["created"]
+        } else {
+            vec!["updated", "expires"]
+        } {
+            for bad in [
+                "not-a-timestamp",
+                "2026-02-30T09:00:00Z",
+                "2026-12-11T09:00:00+01:00",
+            ] {
+                let mut invalid = value.clone();
+                invalid[key] = json!(bad);
+                assert!(!schema.is_valid(&invalid), "{name}: {key}: {bad}");
+            }
+        }
+        if name == "item" {
+            for key in ["id", "parent"] {
+                for bad in ["bad", "80000000000000000000000000"] {
+                    let mut invalid = value.clone();
+                    invalid[key] = json!(bad);
+                    assert!(!schema.is_valid(&invalid));
+                }
+            }
+            for (key, bad) in [
+                ("title", json!("")),
+                ("title", json!("   ")),
+                ("sort", json!("")),
+                ("sort", json!("é")),
+                ("done", json!("false")),
+                ("bad-key", json!("value")),
+            ] {
+                let mut invalid = value.clone();
+                invalid[key] = bad;
+                assert!(!schema.is_valid(&invalid), "item: {key}");
+            }
+        } else {
+            for bad in [
+                "human:bad",
+                "agent:80000000000000000000000000",
+                "other:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            ] {
+                let mut invalid = value.clone();
+                invalid["author"] = json!(bad);
+                assert!(!schema.is_valid(&invalid));
+            }
+            let mut invalid = value.clone();
+            invalid["key"] = json!("reading-notes");
+            assert!(!schema.is_valid(&invalid));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn core_and_schema_reject_unicode_blank_titles() -> Result<(), Box<dyn Error>> {
+    let list = ListManifest::parse(LIST)?;
+    let input = "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"01ARZ3NDEKTSV4RRFFQ69G5FAY\"\nsort: \"a0\"\ntitle: \"Title\"\n---\n";
+    let mut item = ItemDocument::parse(input, &list)?;
+    let mut value = front_matter_json(input)?;
+    let schema = validator("item")?;
+    for blank in [
+        "",
+        " \t",
+        "\u{85}",
+        "\u{a0}",
+        "\u{1680}",
+        "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+        "\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{202f}",
+        "\u{205f}",
+        "\u{3000}",
+        "\u{feff}",
+        " \u{85}\u{feff}\u{200b}",
+    ] {
+        item.title = blank.into();
+        value["title"] = json!(blank);
+        assert!(!schema.is_valid(&value), "{blank:?}");
+        assert!(
+            matches!(
+                item.to_markdown(&list),
+                Err(mrlstr_core::Error::Validation(_))
+            ),
+            "{blank:?}"
+        );
+        let input = input.replace("\"Title\"", &serde_json::to_string(blank)?);
+        assert!(
+            matches!(
+                ItemDocument::parse(&input, &list),
+                Err(mrlstr_core::Error::Validation(_))
+            ),
+            "{blank:?}"
+        );
+        let mut invalid_list = list.clone();
+        invalid_list.fields[0].name = blank.into();
+        assert!(invalid_list.validate().is_err(), "field: {blank:?}");
+        let mut profile = ProfileManifest::parse(PROFILE)?;
+        profile.author.name = blank.into();
+        assert!(profile.validate().is_err(), "author: {blank:?}");
+    }
+    for title in ["\u{feff}Title\u{85}", "\u{200b}東京\u{200d}"] {
+        item.title = title.into();
+        value["title"] = json!(title);
+        assert!(schema.is_valid(&value));
+        assert_eq!(ItemDocument::parse(&item.to_markdown(&list)?, &list)?, item);
     }
     Ok(())
 }

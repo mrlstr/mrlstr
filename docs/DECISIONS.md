@@ -2,6 +2,10 @@
 
 Design questions settled in conversation. Each entry says what was decided and why; ADRs under docs/adr/ hold the hard-to-reverse ones.
 
+## 2026-12-11 — #9 serializer
+
+- Front matter uses a deliberately strict JSON-compatible YAML subset: bare ASCII keys, double-quoted JSON strings, finite decimal numbers, booleans, and inline string arrays, one value per physical line. A small parser delegates scalar/array escaping to serde_json; a hand-written emitter sorts keys and fixes quoting and decimal formatting. General YAML features (comments, aliases, tags, multiline scalars, nested maps) are rejected rather than ambiguously interpreted. Timestamps use existing rmcp dependency jiff 1.x and canonical UTC `Z` spelling. Until a non-checklist opt-in key is specified, only Checklist allows `done`. Secret Fields reserve `age:` single-line envelopes for reading and lossless reserialization only; this neither verifies ciphertext nor encrypts/decrypts or authorizes a write.
+
 ## 2026-12-11 — M1 design interview, round 1
 
 - M1 scope: core (repo format, git commits, SQLite index, CRUD, revert/restore) ships implemented; E2EE, List Templates, Commit Templates, and the context store ship as designs plus format reservations in M1 so no later migration is needed. E2EE implementation gets its own milestone before sync; template and context-store MCP tools land at M3.

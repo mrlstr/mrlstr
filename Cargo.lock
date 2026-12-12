@@ -2126,6 +2126,7 @@ name = "mrlstr-core"
 version = "0.1.0"
 dependencies = [
  "git2",
+ "jiff 1.1.0",
  "jsonschema",
  "rusqlite",
  "serde",

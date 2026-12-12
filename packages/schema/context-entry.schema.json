@@ -5,9 +5,9 @@
   "type": "object",
   "required": ["author", "updated"],
   "properties": {
-    "author": { "type": "string" },
-    "updated": { "type": "string", "format": "date-time" },
-    "expires": { "type": "string", "format": "date-time" }
+    "author": { "type": "string", "pattern": "^(human|agent):[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "updated": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "expires": { "type": "string", "format": "date-time", "pattern": "Z$" }
   },
   "additionalProperties": false
 }
