@@ -639,52 +639,6 @@ fn meta_tracks_head_oid_per_space() -> TestResult {
 }
 
 #[test]
-#[ignore = "release performance gate; Windows measures without a time assertion"]
-fn insert_10k_under_3s() -> TestResult {
-    if cfg!(debug_assertions) {
-        return Err("run this performance gate with --release".into());
-    }
-    let fixture = Fixture::with_list()?;
-    let (_dir, mut index) = index()?;
-    index.sync_space(&fixture.space)?;
-    let list_id = common::LIST_TOML
-        .split('"')
-        .nth(1)
-        .ok_or("missing list id")?
-        .parse()?;
-    let inputs = (0..10_000)
-        .map(|n| ItemInput {
-            title: format!("Item {n}"),
-            ..ItemInput::default()
-        })
-        .collect();
-    let start = std::time::Instant::now();
-    let result = item::add(&fixture.space, list_id, inputs, &human(), &human_grant())?;
-    index.after_write(&fixture.space, &result)?;
-    let elapsed = start.elapsed();
-    assert_eq!(
-        index.items_in_list(common::space_id(), list_id)?.len(),
-        10_001
-    );
-    eprintln!(
-        "insert_10k_under_3s: {elapsed:?}; Windows assertion disabled: {}",
-        cfg!(windows)
-    );
-    if !cfg!(windows) {
-        let multiplier = if std::env::var_os("CI").is_some() {
-            3
-        } else {
-            1
-        };
-        assert!(
-            elapsed < std::time::Duration::from_secs(3 * multiplier),
-            "10k insert+index took {elapsed:?}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn dirty_worktree_rebuild_reports_state() -> TestResult {
     let fixture = Fixture::with_list()?;
     let (_dir, mut index) = index()?;

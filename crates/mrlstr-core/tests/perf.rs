@@ -1,0 +1,110 @@
+//! Release-only wall-clock gates; Windows measures the same public API paths.
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{Fixture, TestResult, human, human_grant, perf_budget};
+use mrlstr_core::{Index, ItemInput, ItemPatch, ListManifest, item};
+
+fn measure(name: &str, elapsed: Duration, base: Duration) {
+    eprintln!("PERF {name}: {:.3}s", elapsed.as_secs_f64());
+    if let Some(budget) = perf_budget(base) {
+        assert!(
+            elapsed < budget,
+            "{name} took {elapsed:?}; budget {budget:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release-only performance gate; run with --release --run-ignored all"]
+fn insert_10k_and_index() -> TestResult {
+    if cfg!(debug_assertions) {
+        return Err("run this performance gate with --release".into());
+    }
+    let fixture = Fixture::with_list()?;
+    let state = tempfile::tempdir()?;
+    let mut index = Index::open_path(&state.path().join("index.sqlite"))?;
+    index.sync_space(&fixture.space)?;
+    let list_id = ListManifest::parse(common::LIST_TOML)?.id;
+    let inputs = (0..10_000)
+        .map(|n| ItemInput {
+            title: format!("Item {n}"),
+            ..ItemInput::default()
+        })
+        .collect();
+    let start = Instant::now();
+    let result = item::add(&fixture.space, list_id, inputs, &human(), &human_grant())?;
+    let written = start.elapsed();
+    index.after_write(&fixture.space, &result)?;
+    let elapsed = start.elapsed();
+    eprintln!(
+        "PERF_PHASE insert_10k_and_index: write={:.3}s index={:.3}s",
+        written.as_secs_f64(),
+        (elapsed - written).as_secs_f64()
+    );
+    assert_eq!(
+        index.items_in_list(common::space_id(), list_id)?.len(),
+        10_001
+    );
+    fixture.assert_clean()?;
+    measure("insert_10k_and_index", elapsed, Duration::from_secs(3));
+    Ok(())
+}
+
+#[test]
+#[ignore = "release-only performance gate; run with --release --run-ignored all"]
+fn single_edit_commit() -> TestResult {
+    if cfg!(debug_assertions) {
+        return Err("run this performance gate with --release".into());
+    }
+    let fixture = Fixture::with_list()?;
+    let state = tempfile::tempdir()?;
+    let mut index = Index::open_path(&state.path().join("index.sqlite"))?;
+    let list_id = ListManifest::parse(common::LIST_TOML)?.id;
+    item::add(
+        &fixture.space,
+        list_id,
+        (0..99)
+            .map(|n| ItemInput {
+                title: format!("Item {n}"),
+                ..ItemInput::default()
+            })
+            .collect(),
+        &human(),
+        &human_grant(),
+    )?;
+    index.sync_space(&fixture.space)?;
+    let mut best = Duration::MAX;
+    // Warm filesystem/libgit2/SQLite caches once, then use the minimum of five
+    // complete writes to resist scheduler and antivirus outliers.
+    for run in 0..=5 {
+        let patch = ItemPatch {
+            title: Some(format!("Edited {run}")),
+            ..ItemPatch::new(common::ITEM_ID.parse()?)
+        };
+        let start = Instant::now();
+        let result = item::update(
+            &fixture.space,
+            list_id,
+            vec![patch],
+            &human(),
+            &human_grant(),
+        )?;
+        index.after_write(&fixture.space, &result)?;
+        let elapsed = start.elapsed();
+        if run > 0 {
+            best = best.min(elapsed);
+        }
+    }
+    assert_eq!(
+        index
+            .item(common::space_id(), common::ITEM_ID.parse()?)?
+            .ok_or("missing item")?
+            .title,
+        "Edited 5"
+    );
+    fixture.assert_clean()?;
+    measure("single_edit_commit", best, Duration::from_millis(20));
+    Ok(())
+}
