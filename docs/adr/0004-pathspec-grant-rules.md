@@ -11,7 +11,11 @@ to List manifests under `lists/<slug>/`; gitignore-style basename matching
 and rule order make it override the broader `lists/**` rule.
 
 The Agent's handle is only opened on granted repositories: the repository
-boundary in ADR 0001 and the architecture is the first lock. The tree-diff
+boundary in ADR 0001 and the architecture is the first lock. Core may read
+ungranted repositories internally when an operation's correctness needs it,
+such as finding every Space a Batch touched before undoing it, as long as
+nothing read there reaches the Agent; the operation then fails with a
+Permission error that names no Space. The tree-diff
 pathspec check is the second lock. From M1 every write passes through core's
 check with an Actor; the human Actor holds an implicit all-paths Write Grant
 until M3 loads real Grants.
