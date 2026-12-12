@@ -55,6 +55,29 @@ name = "Second"
 "#;
 
 #[test]
+fn completable_manifest_round_trips_with_and_without_opt_in() -> Result<(), Box<dyn Error>> {
+    let table = LIST.replace("checklist", "table");
+    for (key, expected) in [
+        ("", false),
+        ("completable = false\n", false),
+        ("completable = true\n", true),
+    ] {
+        let list = ListManifest::parse(&format!("{key}{table}"))?;
+        assert_eq!(list.completable, expected);
+        assert_eq!(list.is_completable(), expected);
+        let output = list.to_toml()?;
+        assert!(output.starts_with(&format!("completable = {expected}\nformat = 1\n")));
+        assert_eq!(ListManifest::parse(&output)?, list);
+    }
+    for key in ["", "completable = false\n", "completable = true\n"] {
+        let list = ListManifest::parse(&format!("{key}{LIST}"))?;
+        assert!(list.is_completable());
+        assert_eq!(ListManifest::parse(&list.to_toml()?)?, list);
+    }
+    Ok(())
+}
+
+#[test]
 fn serializer_deterministic_lf() -> Result<(), Box<dyn Error>> {
     let profile = ProfileManifest::parse(PROFILE)?;
     let space = SpaceManifest::parse(SPACE)?;

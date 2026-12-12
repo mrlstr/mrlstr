@@ -9,6 +9,7 @@
     "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
     "name": { "type": "string", "minLength": 1 },
     "kind": { "enum": ["checklist", "table", "kanban", "cards"] },
+    "completable": { "type": "boolean", "default": false },
     "fields": {
       "type": "array",
       "items": {

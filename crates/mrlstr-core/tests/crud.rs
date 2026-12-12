@@ -29,6 +29,7 @@ fn crud_space_list_field_item() -> TestResult {
     let created = list::create(
         &fixture.space,
         ListInput {
+            completable: false,
             name: "Reading".into(),
             kind: Kind::Checklist,
             fields: vec![field.clone()],
@@ -88,6 +89,7 @@ fn crud_space_list_field_item() -> TestResult {
             &fixture.space,
             list_id,
             ListSchema {
+                completable: false,
                 name: None,
                 fields: vec![incompatible],
                 commit_template: None
@@ -103,7 +105,7 @@ fn crud_space_list_field_item() -> TestResult {
         ..field
     };
     assert!(
-        matches!(list::update_schema(&fixture.space, list_id, ListSchema { name: None, fields: vec![secret], commit_template: None }, &actor, &grant), Err(Error::Validation(message)) if message == "cannot change Field secrecy until encryption exists")
+        matches!(list::update_schema(&fixture.space, list_id, ListSchema { completable: false, name: None, fields: vec![secret], commit_template: None }, &actor, &grant), Err(Error::Validation(message)) if message == "cannot change Field secrecy until encryption exists")
     );
     let agent_grant = common::agent_grant(mrlstr_core::GrantLevel::Write);
     assert!(matches!(
@@ -116,6 +118,7 @@ fn crud_space_list_field_item() -> TestResult {
         &fixture.space,
         list_id,
         ListSchema {
+            completable: false,
             name: None,
             fields: vec![],
             commit_template: None,
@@ -180,6 +183,149 @@ fn crud_space_list_field_item() -> TestResult {
 }
 
 #[test]
+fn completable_schema_narrowing_requires_no_done_values() -> TestResult {
+    use mrlstr_core::{ItemInput, ItemPatch, Kind, ListInput, ListSchema, item, list};
+    let fixture = common::Fixture::initialized()?;
+    let actor = common::human();
+    let grant = common::human_grant();
+    let created = list::create(
+        &fixture.space,
+        ListInput {
+            name: "Completable".into(),
+            kind: Kind::Table,
+            completable: true,
+            fields: vec![],
+            commit_template: None,
+        },
+        &actor,
+        &grant,
+    )?;
+    let id = created.value.manifest.id;
+    let flip = |completable| {
+        list::update_schema(
+            &fixture.space,
+            id,
+            ListSchema {
+                name: None,
+                completable,
+                fields: vec![],
+                commit_template: None,
+            },
+            &actor,
+            &grant,
+        )
+    };
+    flip(false)?;
+    flip(true)?;
+    let added = item::add(
+        &fixture.space,
+        id,
+        vec![
+            ItemInput {
+                title: "Not applicable".into(),
+                ..ItemInput::default()
+            },
+            ItemInput {
+                title: "Incomplete".into(),
+                done: Some(false),
+                ..ItemInput::default()
+            },
+        ],
+        &actor,
+        &grant,
+    )?;
+    let item_id = added.value[1].id;
+    for done in [false, true] {
+        if done {
+            item::update(
+                &fixture.space,
+                id,
+                vec![ItemPatch {
+                    done: Some(Some(true)),
+                    ..ItemPatch::new(item_id)
+                }],
+                &actor,
+                &grant,
+            )?;
+        }
+        let before = fixture.head()?;
+        assert!(
+            matches!(flip(false), Err(Error::Validation(message)) if message == "done is allowed only for Checklist Lists until opt-in is specified")
+        );
+        assert_eq!(fixture.head()?, before);
+        assert_eq!(
+            item::get(&fixture.space, id, item_id, &actor, &grant)?.done,
+            Some(done)
+        );
+        fixture.assert_clean()?;
+    }
+    item::update(
+        &fixture.space,
+        id,
+        vec![ItemPatch {
+            done: Some(None),
+            ..ItemPatch::new(item_id)
+        }],
+        &actor,
+        &grant,
+    )?;
+    flip(false)?;
+    assert!(
+        !list::get(&fixture.space, id, &actor, &grant)?
+            .manifest
+            .is_completable()
+    );
+    assert!(
+        item::all(&fixture.space, id, &actor, &grant)?
+            .iter()
+            .all(|item| item.done.is_none())
+    );
+    fixture.assert_clean()
+}
+
+#[test]
+fn checklist_schema_can_clear_explicit_completion_with_done_values() -> TestResult {
+    use mrlstr_core::{ItemPatch, ListSchema, item, list};
+    let fixture = common::Fixture::with_list()?;
+    let actor = common::human();
+    let grant = common::human_grant();
+    let manifest = mrlstr_core::ListManifest::parse(common::LIST_TOML)?;
+    item::update(
+        &fixture.space,
+        manifest.id,
+        vec![ItemPatch {
+            done: Some(Some(false)),
+            ..ItemPatch::new(common::ITEM_ID.parse()?)
+        }],
+        &actor,
+        &grant,
+    )?;
+    let items = item::all(&fixture.space, manifest.id, &actor, &grant)?;
+    assert!(items.iter().any(|item| item.done.is_some()));
+    for completable in [true, false] {
+        let updated = list::update_schema(
+            &fixture.space,
+            manifest.id,
+            ListSchema {
+                name: None,
+                completable,
+                fields: manifest.fields.clone(),
+                commit_template: None,
+            },
+            &actor,
+            &grant,
+        )?;
+        assert_eq!(updated.value.manifest.completable, completable);
+        assert!(updated.value.manifest.is_completable());
+        assert_eq!(
+            item::all(&fixture.space, manifest.id, &actor, &grant)?,
+            items
+        );
+    }
+    fixture.assert_clean()
+}
+
+#[test]
 fn reads_require_actor_and_space_bound_grants() -> TestResult {
     use mrlstr_core::{GrantLevel, item, list};
     let fixture = common::Fixture::with_list()?;
@@ -227,6 +373,7 @@ fn item_patches_set_unset_sort_and_compatible_schema_types() -> TestResult {
     let id = list::create(
         &fixture.space,
         ListInput {
+            completable: false,
             name: "Links".into(),
             kind: Kind::Checklist,
             fields: vec![field.clone()],
@@ -276,6 +423,7 @@ fn item_patches_set_unset_sort_and_compatible_schema_types() -> TestResult {
         &fixture.space,
         id,
         ListSchema {
+            completable: false,
             name: None,
             fields: vec![Field {
                 field_type: FieldType::Url,
@@ -380,6 +528,7 @@ fn list_crud_and_slug_collisions() -> TestResult {
     let actor = common::human();
     let grant = common::human_grant();
     let input = || ListInput {
+        completable: false,
         name: "Reading".into(),
         kind: Kind::Checklist,
         fields: vec![],
@@ -398,6 +547,7 @@ fn list_crud_and_slug_collisions() -> TestResult {
         &fixture.space,
         id,
         ListSchema {
+            completable: false,
             name: None,
             fields: vec![],
             commit_template: Some("{op} custom".into()),
@@ -921,6 +1071,7 @@ fn field_secrecy_flips_require_no_existing_values() -> TestResult {
     let list_id = list::create(
         &fixture.space,
         ListInput {
+            completable: false,
             name: "Notes".into(),
             kind: Kind::Checklist,
             fields: vec![field(false)],
@@ -950,6 +1101,7 @@ fn field_secrecy_flips_require_no_existing_values() -> TestResult {
             &fixture.space,
             list_id,
             ListSchema {
+                completable: false,
                 name: None,
                 fields: vec![field(secret)],
                 commit_template: None,

@@ -54,11 +54,34 @@ confirm_deletes = true
 "#;
 
 #[test]
+fn list_schema_accepts_only_boolean_completable() -> Result<(), Box<dyn Error>> {
+    let schema = validator("list")?;
+    let generic: toml::Value = toml::from_str(LIST)?;
+    let value = serde_json::to_value(generic)?;
+    assert!(schema.is_valid(&value));
+    for completable in [json!(false), json!(true)] {
+        let mut valid = value.clone();
+        valid["completable"] = completable;
+        assert!(schema.is_valid(&valid));
+    }
+    for completable in [json!("true"), json!(0), json!(null), json!([]), json!({})] {
+        let mut invalid = value.clone();
+        invalid["completable"] = completable;
+        assert!(!schema.is_valid(&invalid), "{invalid}");
+    }
+    Ok(())
+}
+
+#[test]
 fn json_schema_serializer_output() -> Result<(), Box<dyn Error>> {
     for (name, output) in [
         ("profile", ProfileManifest::parse(PROFILE)?.to_toml()?),
         ("space", SpaceManifest::parse(SPACE)?.to_toml()?),
         ("list", ListManifest::parse(LIST)?.to_toml()?),
+        (
+            "list",
+            ListManifest::parse(&format!("completable = true\n{LIST}"))?.to_toml()?,
+        ),
     ] {
         let generic: toml::Value = toml::from_str(&output)?;
         let value = serde_json::to_value(generic)?;
@@ -150,9 +173,9 @@ fn front_matter_json(output: &str) -> Result<Value, Box<dyn Error>> {
 }
 
 fn validate_markdown_serializer_output() -> Result<(), Box<dyn Error>> {
-    let list = ListManifest::parse(LIST)?;
+    let list = ListManifest::parse(&format!("completable = true\n{LIST}"))?;
     let item = ItemDocument::parse(
-        "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"01ARZ3NDEKTSV4RRFFQ69G5FAY\"\nparent: \"01ARZ3NDEKTSV4RRFFQ69G5FAZ\"\nsort: \"a0\"\nstatus: \"new\"\ntitle: \"Read the next chapter\"\n---\nNotes.\n",
+        "---\ncreated: \"2026-12-11T09:00:00Z\"\ndone: false\nid: \"01ARZ3NDEKTSV4RRFFQ69G5FAY\"\nparent: \"01ARZ3NDEKTSV4RRFFQ69G5FAZ\"\nsort: \"a0\"\nstatus: \"new\"\ntitle: \"Read the next chapter\"\n---\nNotes.\n",
         &list,
     )?;
     let context = ContextEntryDocument::parse(
