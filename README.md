@@ -19,7 +19,7 @@ Secret envelopes are reserved only;
 encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
-No history operations, authentication, pairing, sync, or
+No authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
@@ -48,6 +48,8 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
 - `mrlstr-core::watcher`: native debounced Space/HEAD observation, external-change
   reports, and joined shutdown; never commits. Call `Index::after_write` under
   the shared index mutex to suppress redundant core-write projections.
+- `crates/mrlstr-core::history`: Commit log with Read filtering, revert Commit,
+  undo Batch across Spaces, and restore List by ULID, all through the Writer.
 
 ## Build
 
