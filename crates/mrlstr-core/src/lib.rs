@@ -51,3 +51,6 @@ pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
 pub use profile::Profile;
 pub use space::{Space, SpaceInput, SpaceSummary, SpaceWriteLock};
 pub use subject::{SubjectContext, render_subject};
+
+pub mod watcher;
+pub use watcher::{Watcher, WatcherConfig, WatcherEvent};
