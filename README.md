@@ -19,10 +19,12 @@ Secret envelopes are reserved only;
 encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
-No index projection, history operations, authentication, pairing, sync, or
+No history operations, authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
+The disposable SQLite index supports transactional incremental synchronization,
+rebuilds, dirty-worktree reporting, and presence-only Secret Fields.
 
 ## Layout and profiles
 
@@ -38,6 +40,9 @@ to the desktop's loopback HTTP endpoint is reserved for M3.
 - `docs/adr`: architectural decisions.
 - Profile data: `~/MrLister/<profile>/`; private state: `~/.mrlstr/<profile>/`.
   The profile manifest is not a parent repository. Each space is independent.
+- `mrlstr-core::index`: fixed-schema EAV projections in private Profile state;
+  call `Index::after_write` or `sync_space` after each published Commit. Indexed
+  reads are trusted storage APIs, not Agent-facing authorization shortcuts.
 
 ## Build
 

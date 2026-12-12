@@ -1,8 +1,8 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
 //! Profiles, Spaces, List/Field/Item CRUD, and moves use attributed Commits
-//! with tree-diff permission checks. Index projection, history operations,
-//! and the Context Entry API remain later M1 tickets.
+//! with tree-diff permission checks. Disposable index projection is available;
+//! history operations and the Context Entry API remain later M1 tickets.
 
 #![forbid(unsafe_code)]
 
@@ -34,6 +34,9 @@ pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{GrantLevel, Kind};
 pub use error::Error;
 pub use format::FormatState;
+pub use index::{
+    INDEX_FORMAT, Index, IndexedItem, LogicalRow, LogicalSnapshot, SyncMode, SyncReport,
+};
 pub use item::{Item, ItemInput, ItemPatch, ListRef, MoveResult};
 pub use list::{List, ListInput, ListSchema};
 pub use manifest::{
