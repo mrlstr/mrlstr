@@ -63,7 +63,8 @@ pub struct ContextEntry {
     pub updated: Timestamp,
     /// Absolute expiry retained in the file; absent means no expiry.
     pub expires: Option<Timestamp>,
-    /// Canonical UTF-8 Markdown, including its final newline.
+    /// Canonical UTF-8 Markdown: LF line endings and, unless empty, exactly
+    /// one final LF, whatever the bytes on disk hold.
     pub value: String,
 }
 
@@ -89,7 +90,7 @@ impl TryFrom<ContextEntryDocument> for ContextEntry {
             author: document.author.parse()?,
             updated: parse_time(&document.updated)?,
             expires: document.expires.as_deref().map(parse_time).transpose()?,
-            value: document.body,
+            value: crate::document::canonical_body(&document.body),
         })
     }
 }

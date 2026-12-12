@@ -594,3 +594,86 @@ fn concurrent_sets_respect_space_cap() -> TestResult {
     assert_eq!(fixture.commit_count()?, before + 1);
     fixture.assert_clean()
 }
+
+fn document_at(seconds: i64, body: &str) -> TestResult<String> {
+    let updated = jiff::Timestamp::from_second(seconds)?;
+    let expires = jiff::Timestamp::from_second(seconds + 604_800)?;
+    let canonical = ContextEntryDocument {
+        key: "notes".into(),
+        author: agent().identity().to_string(),
+        updated: updated.to_string(),
+        expires: Some(expires.to_string()),
+        body: "notes\n".into(),
+    }
+    .to_markdown()?;
+    let header = canonical
+        .strip_suffix("notes\n")
+        .expect("canonical body is last");
+    Ok(format!("{header}{body}"))
+}
+
+#[test]
+fn context_entry_values_are_canonical_on_read() -> TestResult {
+    let document = ContextEntryDocument {
+        key: "notes".into(),
+        author: human().identity().to_string(),
+        updated: "2020-01-01T00:00:00Z".into(),
+        expires: None,
+        body: "notes\r\n\r\n".into(),
+    };
+    assert_eq!(context::ContextEntry::try_from(document)?.value, "notes\n");
+    let now = jiff::Timestamp::now().as_second();
+    let clock = Clock::Fixed {
+        seconds: now,
+        offset_minutes: 0,
+    };
+    for body in ["notes\r\n", "notes"] {
+        let fixture = Fixture::initialized()?;
+        let raw = document_at(now, body)?;
+        fixture.writer().commit(
+            &human(),
+            &human_grant(),
+            &common::request(
+                Op::ContextSet,
+                vec![common::write("context/notes.md", raw.clone())],
+            ),
+        )?;
+        assert_eq!(
+            fs::read(fixture.root().join("context/notes.md"))?,
+            raw.as_bytes()
+        );
+        let entry = context::get(
+            &fixture.space,
+            "notes",
+            &agent(),
+            &agent_grant(GrantLevel::Read),
+        )?
+        .expect("entry without expiry reached");
+        assert_eq!(entry.value, "notes\n", "{body:?}");
+        // Same metadata and canonical value, but the file on disk is not
+        // canonical, so the set must publish a canonicalizing Commit.
+        let written = set(&fixture, "notes", "notes\n", None, clock)?;
+        assert_eq!(written, entry);
+        assert_eq!(
+            fs::read_to_string(fixture.root().join("context/notes.md"))?,
+            document_at(now, "notes\n")?
+        );
+        let head = fixture.head()?;
+        let again = context::set_with_clock(
+            &fixture.space,
+            "notes",
+            "notes\n",
+            None,
+            &agent(),
+            &agent_grant(GrantLevel::Read),
+            clock,
+        );
+        assert!(
+            matches!(&again, Err(Error::Validation(message)) if message == "no changes to commit"),
+            "{again:?}"
+        );
+        assert_eq!(fixture.head()?, head);
+        fixture.assert_clean()?;
+    }
+    Ok(())
+}
