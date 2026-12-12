@@ -28,6 +28,7 @@ rmcp = { version = "=3.12.1", default-features = false, features = ["server", "t
 tokio = { version = "1", features = ["macros", "rt", "io-std"] }
 tauri = { version = "2.13", features = [] }
 tauri-build = { version = "2.8", features = [] }
+notify = "9"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

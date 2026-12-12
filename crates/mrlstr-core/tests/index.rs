@@ -42,6 +42,30 @@ fn index_equals_rebuild() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn dirty_capture_skips_temporary_filenames_and_projects_valid_edits() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let (_dir, mut index) = index()?;
+    index.sync_space(&fixture.space)?;
+    let temporary = "lists/reading/items/.tmp123";
+    std::fs::write(fixture.root().join(temporary), b"unfinished bytes")?;
+    std::fs::write(
+        fixture.root().join(item_path("reading")),
+        common::item("External"),
+    )?;
+    let report = index.sync_space(&fixture.space)?;
+    assert!(report.dirty_worktree);
+    assert_eq!(report.ignored, vec![temporary]);
+    assert_eq!(
+        index
+            .item(common::space_id(), common::ITEM_ID.parse()?)?
+            .ok_or("missing Item")?
+            .title,
+        "External"
+    );
+    Ok(())
+}
+
 const CIPHERTEXT: &str = "age:reserved-index-test-envelope";
 
 #[expect(
