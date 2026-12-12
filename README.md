@@ -78,6 +78,32 @@ Rust lint/test checks use Tauri's development context and do not need dist;
 release packaging requires the frontend build first. Do not add Git-based
 Cargo or pnpm dependencies from SHA-256 repositories.
 
+### Performance
+
+The ignored release gates exercise public core writes plus SQLite projection:
+10,000 Item inserts in < 3 s, and one Item edit in < 20 ms. Run them explicitly;
+the normal correctness suite skips them:
+
+```text
+cargo test --release -p mrlstr-core --test perf -- --ignored --nocapture --test-threads=1
+```
+
+CI uses `cargo nextest run --release -p mrlstr-core --test perf --run-ignored all --no-capture`
+to run serially and print `PERF` measurements. Linux/macOS CI allows 3x the
+raw budgets (< 9 s / < 60 ms); local Linux/macOS runs assert the raw budgets.
+Windows measures the same scenarios without time assertions. The single-edit
+result is the minimum of five complete edit-and-index runs after one warm-up,
+against 100 Items. The Windows baseline is 16.6 s / 0.050 s; this is not a
+claim that Windows meets the raw budgets. See [#16 decisions](docs/DECISIONS.md).
+
+`windows_paths_crlf_longpaths` checks paths beyond 260 characters, CRLF
+ingestion, LF output, and repository-local Git settings. To see the M1 journey
+and its real terminal Git history:
+
+```text
+cargo test -p mrlstr-core --test end_to_end -- --nocapture
+```
+
 ## License
 
 This is a split license, not dual licensing. Core, MCP, stdio, and the public

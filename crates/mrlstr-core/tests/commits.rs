@@ -871,3 +871,119 @@ fn writer_rejects_stale_head() -> TestResult {
     assert!(!fixture.root().join(item_path("other")).exists());
     fixture.assert_clean()
 }
+
+fn many_items(count: usize) -> Vec<FileChange> {
+    (0..count)
+        .map(|n| {
+            write(
+                &format!("lists/reading/items/{}.md", Ulid::generate()),
+                format!("---\ntitle: \"Item {n}\"\n---\n"),
+            )
+        })
+        .collect()
+}
+
+fn loose_objects(root: &std::path::Path) -> TestResult<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(root.join(".git").join("objects"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            count += fs::read_dir(entry.path())?.count();
+        }
+    }
+    Ok(count)
+}
+
+fn packs(root: &std::path::Path) -> TestResult<Vec<String>> {
+    let directory = root.join(".git").join("objects").join("pack");
+    if !directory.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+fn system_git(root: &std::path::Path, args: &[&str]) -> TestResult<Option<String>> {
+    let output = match std::process::Command::new("git")
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("git not found; skipping system git {args:?}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(Some(String::from_utf8(output.stdout)?))
+}
+
+#[test]
+fn large_requests_pack_objects() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let loose_before = loose_objects(fixture.root())?;
+    assert!(packs(fixture.root())?.is_empty(), "fixture starts loose");
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::AddItems, many_items(200)),
+    )?;
+    let packs = packs(fixture.root())?;
+    assert_eq!(packs.len(), 2, "one .pack and one .idx: {packs:?}");
+    let extensions: Vec<_> = packs
+        .iter()
+        .filter_map(|name| std::path::Path::new(name).extension())
+        .collect();
+    assert_eq!(extensions, ["idx", "pack"], "{packs:?}");
+    let loose_after = loose_objects(fixture.root())?;
+    assert!(
+        loose_after < loose_before + 200,
+        "loose objects grew from {loose_before} to {loose_after}"
+    );
+    assert_eq!(result.value.len(), 200);
+    fixture.assert_clean()?;
+    let head = fixture.head()?;
+    assert_eq!(result.commits[0].to_string(), head);
+    if system_git(fixture.root(), &["fsck", "--strict"])?.is_some() {
+        let log = system_git(fixture.root(), &["log", "--format=%H %s"])?.unwrap_or_default();
+        assert!(log.starts_with(&format!("{head} add_items: test")), "{log}");
+        let files = system_git(fixture.root(), &["ls-tree", "-r", "--name-only", "HEAD"])?
+            .unwrap_or_default();
+        assert_eq!(files.lines().count(), 203, "{files}");
+    }
+    Ok(())
+}
+
+#[test]
+fn small_requests_write_loose_objects() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let loose_before = loose_objects(fixture.root())?;
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::AddItems, many_items(64)),
+    )?;
+    assert!(
+        packs(fixture.root())?.is_empty(),
+        "no packfile below the threshold"
+    );
+    assert!(
+        loose_objects(fixture.root())? >= loose_before + 64,
+        "every blob is a loose object"
+    );
+    fixture.assert_clean()?;
+    Ok(())
+}

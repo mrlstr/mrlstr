@@ -13,6 +13,16 @@ use ulid::Ulid;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
+pub fn perf_budget(base: std::time::Duration) -> Option<std::time::Duration> {
+    if cfg!(windows) {
+        None
+    } else if std::env::var_os("CI").is_some() {
+        Some(base * 3)
+    } else {
+        Some(base)
+    }
+}
+
 pub const SPACE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 pub const PROFILE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 pub const AGENT_ID: &str = "01JF0000000000000000000AGT";

@@ -4,7 +4,11 @@
 //! [`Writer::commit`] runs these steps in order. Every step before (h) fails
 //! without touching HEAD, the Git index, or the worktree; every step before (d)
 //! also leaves the object database unchanged, and objects written by (d) for a
-//! request that later fails are unreachable.
+//! request that later fails are unreachable. A request with more than 64
+//! changes keeps its new objects in memory and writes them as one indexed
+//! packfile after the Commit object is created and before HEAD moves, so a
+//! failure before then writes nothing, and a lost race in (h) leaves at most one
+//! unreferenced packfile, which `git gc` removes.
 //!
 //! - (a) Format gate: a read-only Space returns [`Error::Format`]. The
 //!   reread `_space.toml` must keep the `id` read at open, else
@@ -41,7 +45,8 @@
 //!   returns [`Error::ConfirmationRequired`] here too.
 //! - (d) Candidate tree: an in-memory SHA-256 index is loaded from the HEAD
 //!   tree, blobs are written from the prepared bytes, and the tree is written to
-//!   the object database. The repository's index file and worktree are not used,
+//!   the object database (in memory for a request above the pack threshold).
+//!   The repository's index file and worktree are not used,
 //!   so worktree line endings and filters cannot affect the Commit.
 //! - (e) Actual diff: HEAD tree to candidate tree with rename detection.
 //! - (f) An empty diff returns [`Error::Validation`]; there are no empty Commits.
@@ -635,6 +640,13 @@ impl<'a> Writer<'a> {
         let head_tree = head_commit.as_ref().map(git2::Commit::tree).transpose()?;
         let root = self.space.root();
 
+        let odb = repository.odb()?;
+        let mempack = if request.changes.len() > PACK_THRESHOLD {
+            Some(odb.add_new_mempack_backend(MEMPACK_PRIORITY)?)
+        } else {
+            None
+        };
+
         // (d) candidate tree
         let (candidate, written) =
             candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
@@ -662,6 +674,9 @@ impl<'a> Writer<'a> {
         let parents: Vec<&git2::Commit<'_>> = head_commit.iter().collect();
         let oid =
             repository.commit(None, &signature, &signature, &message, &candidate, &parents)?;
+        if let Some(mempack) = &mempack {
+            write_pack(&repository, &odb, mempack)?;
+        }
         if let Some(hook) = self.before_publish {
             hook();
         }
@@ -684,6 +699,30 @@ impl<'a> Writer<'a> {
             commits: vec![oid],
         })
     }
+}
+
+/// Requests with more changes than this write their objects as one packfile:
+/// a loose object costs one file create and rename each, which dominates
+/// large requests on APFS and NTFS. Smaller requests stay loose so ordinary
+/// edits do not accumulate many tiny packs.
+const PACK_THRESHOLD: usize = 64;
+/// Above libgit2's loose (1) and pack (2) backends, so new objects land in
+/// memory; objects that already exist are only freshened, never duplicated.
+const MEMPACK_PRIORITY: i32 = 1000;
+
+/// Move every object held in `mempack` into one indexed packfile.
+fn write_pack(
+    repository: &Repository,
+    odb: &git2::Odb<'_>,
+    mempack: &git2::Mempack<'_>,
+) -> Result<(), Error> {
+    let mut pack = git2::Buf::new();
+    mempack.dump(repository, &mut pack)?;
+    let mut writer = odb.packwriter()?;
+    std::io::Write::write_all(&mut writer, &pack)?;
+    writer.commit()?;
+    mempack.reset()?;
+    Ok(())
 }
 
 /// Point HEAD's branch at `new` only if it still points at `expected`.
@@ -1206,11 +1245,10 @@ fn update_worktree(
             directories.insert(parent.to_path_buf());
         }
         // Committed bytes are written verbatim: no smudge or EOL filters.
-        fs::write(&target, bytes)?;
-        clear_executable(&target)?;
+        let metadata = write_file(&target, bytes)?;
         // The index names the committed blob and mode directly; re-reading
         // and re-hashing the file through add_path is unnecessary and slow.
-        index.add(&stat_entry(&target, &change.path, id)?)?;
+        index.add(&stat_entry(&metadata, &change.path, id)?)?;
     }
     index.write()?;
     Ok(())
@@ -1220,8 +1258,7 @@ fn update_worktree(
 ///
 /// Stat fields follow libgit2's own conversion so status can trust them
 /// without rehashing; a field it cannot match only costs a content check.
-fn stat_entry(target: &Path, path: &str, id: git2::Oid) -> Result<IndexEntry, Error> {
-    let metadata = fs::symlink_metadata(target)?;
+fn stat_entry(metadata: &fs::Metadata, path: &str, id: git2::Oid) -> Result<IndexEntry, Error> {
     let time = |time: std::io::Result<std::time::SystemTime>| -> IndexTime {
         let since = time
             .ok()
@@ -1234,7 +1271,7 @@ fn stat_entry(target: &Path, path: &str, id: git2::Oid) -> Result<IndexEntry, Er
         )]
         IndexTime::new(since.as_secs() as i32, since.subsec_nanos())
     };
-    let (ctime, dev, ino, uid, gid) = stat_ids(&metadata);
+    let (ctime, dev, ino, uid, gid) = stat_ids(metadata);
     Ok(IndexEntry {
         ctime: ctime.map_or_else(|| time(metadata.created()), |ctime| time(Ok(ctime))),
         mtime: time(metadata.modified()),
@@ -1283,14 +1320,26 @@ const fn stat_ids(_metadata: &fs::Metadata) -> (Option<std::time::SystemTime>, u
     (None, 0, 0, 0, 0)
 }
 
+/// Write `bytes` to `target` as a non-executable file and return its
+/// metadata after the write.
+///
+/// The metadata comes from the open handle: a second path lookup would cost
+/// another open on Windows and could observe a different file.
+fn write_file(target: &Path, bytes: &[u8]) -> Result<fs::Metadata, Error> {
+    let mut file = fs::File::create(target)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    clear_executable(&file)?;
+    Ok(file.metadata()?)
+}
+
 #[cfg(unix)]
-fn clear_executable(target: &Path) -> Result<(), Error> {
+fn clear_executable(file: &fs::File) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    let mut permissions = fs::metadata(target)?.permissions();
+    let mut permissions = file.metadata()?.permissions();
     let mode = permissions.mode();
     if mode & 0o111 != 0 {
         permissions.set_mode(mode & !0o111);
-        fs::set_permissions(target, permissions)?;
+        file.set_permissions(permissions)?;
     }
     Ok(())
 }
@@ -1300,7 +1349,7 @@ fn clear_executable(target: &Path) -> Result<(), Error> {
     clippy::unnecessary_wraps,
     reason = "matches the unix signature; other platforms have no executable bit"
 )]
-const fn clear_executable(_target: &Path) -> Result<(), Error> {
+const fn clear_executable(_file: &fs::File) -> Result<(), Error> {
     Ok(())
 }
 

@@ -54,6 +54,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo nextest run --workspace
+      - name: Release performance gates
+        run: cargo nextest run --release -p mrlstr-core --test perf --run-ignored all --no-capture
       - run: cargo deny check
       - run: python scripts/license-warnings.py
       - run: pnpm install --frozen-lockfile
