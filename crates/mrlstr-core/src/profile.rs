@@ -2,6 +2,180 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::{Actor, Author, Error, FORMAT, ProfileManifest};
+
+/// An opened Profile; its manifest is outside every Space repository.
+#[derive(Debug)]
+pub struct Profile {
+    manifest: ProfileManifest,
+    paths: ProfilePaths,
+}
+
+impl Profile {
+    /// Validated Profile settings and ordered Space references.
+    pub const fn manifest(&self) -> &ProfileManifest {
+        &self.manifest
+    }
+
+    /// Data and private state locations; opening does not create private state.
+    pub const fn paths(&self) -> &ProfilePaths {
+        &self.paths
+    }
+
+    /// Take the Profile-wide exclusive lock that serializes manifest changes.
+    ///
+    /// Blocks until every other holder, in this or another process, drops its
+    /// guard. The lock file `mrlstr.toml.lock` is created if missing and never
+    /// removed, because deleting it would let two holders lock different files.
+    ///
+    /// # Errors
+    /// Returns filesystem errors if the lock file cannot be opened or locked.
+    pub fn lock(&self) -> Result<ProfileLock, Error> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.paths.data.join(LOCK_FILE))?;
+        file.lock()?;
+        Ok(ProfileLock {
+            data: self.paths.data.clone(),
+            _file: file,
+        })
+    }
+
+    /// Change the manifest under the Profile lock; see [`Self::update_locked`].
+    ///
+    /// # Errors
+    /// As [`Self::lock`] and [`Self::update_locked`].
+    pub fn update(
+        &mut self,
+        change: impl FnOnce(&mut ProfileManifest) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let lock = self.lock()?;
+        self.update_locked(&lock, change)
+    }
+
+    /// Reread `mrlstr.toml`, apply `change` to it, and persist it atomically.
+    ///
+    /// Rereading under the lock means a change made through another handle is
+    /// kept rather than overwritten by this handle's cached copy. On success
+    /// the cached manifest is the one written; on failure it is unchanged.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] for a lock taken on another Profile or an
+    /// invalid result, [`Error::NotFound`] without a manifest, any error from
+    /// `change`, and parse or filesystem errors.
+    pub fn update_locked(
+        &mut self,
+        lock: &ProfileLock,
+        change: impl FnOnce(&mut ProfileManifest) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut manifest = self.current(lock)?;
+        change(&mut manifest)?;
+        manifest.validate_paths(&self.paths.data)?;
+        atomic_write(&self.paths.data.join(MANIFEST), &manifest.to_toml()?, true)?;
+        self.manifest = manifest;
+        Ok(())
+    }
+
+    /// The manifest on disk, read while holding the lock.
+    pub(crate) fn current(&self, lock: &ProfileLock) -> Result<ProfileManifest, Error> {
+        if lock.data != self.paths.data {
+            return Err(Error::Validation(
+                "profile lock belongs to another Profile".into(),
+            ));
+        }
+        read_manifest(&self.paths.data)
+    }
+}
+
+/// Exclusive Profile lock; released when dropped.
+#[derive(Debug)]
+pub struct ProfileLock {
+    data: PathBuf,
+    _file: std::fs::File,
+}
+
+const MANIFEST: &str = "mrlstr.toml";
+/// Lock file beside the Profile manifest; never a Space slug.
+pub(crate) const LOCK_FILE: &str = "mrlstr.toml.lock";
+
+fn read_manifest(path: &Path) -> Result<ProfileManifest, Error> {
+    let input = std::fs::read_to_string(path.join(MANIFEST)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::NotFound
+        } else {
+            error.into()
+        }
+    })?;
+    ProfileManifest::parse(&input)
+}
+/// Create a new Profile with explicit human attribution, never overwriting one.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for author settings that cannot form a Git
+/// signature or for an existing Profile, and filesystem errors if the
+/// manifest cannot be written; otherwise as [`open`].
+pub fn create(path: &Path, author: Author) -> Result<Profile, Error> {
+    let manifest = ProfileManifest {
+        format: FORMAT,
+        id: ulid::Ulid::generate(),
+        author,
+        spaces: vec![],
+        templates: vec![],
+    };
+    Actor::human(&manifest).signature(crate::Clock::System)?;
+    let bytes = manifest.to_toml()?;
+    std::fs::create_dir_all(path)?;
+    let target = path.join(MANIFEST);
+    if target.try_exists()? {
+        return Err(Error::Validation("profile already exists".into()));
+    }
+    atomic_write(&target, &bytes, false)?;
+    open(path, &Actor::human(&manifest))
+}
+
+/// Open existing Profile settings; a missing manifest is not implicitly created.
+///
+/// # Errors
+/// Returns [`Error::NotFound`] without a `mrlstr.toml`, [`Error::Validation`]
+/// or [`Error::Format`] for an invalid manifest, invalid Space paths, or an
+/// unavailable home directory, and filesystem errors otherwise.
+pub fn open(path: &Path, _actor: &Actor) -> Result<Profile, Error> {
+    let manifest = read_manifest(path)?;
+    manifest.validate_paths(path)?;
+    let data = path.canonicalize()?;
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .ok_or_else(|| Error::Validation("home directory is unavailable".into()))?;
+    let name = data
+        .file_name()
+        .ok_or_else(|| Error::Validation("profile directory needs a name".into()))?;
+    let state = PathBuf::from(home).join(".mrlstr").join(name);
+    Ok(Profile {
+        manifest,
+        paths: ProfilePaths { data, state },
+    })
+}
+
+fn atomic_write(path: &Path, value: &str, replace: bool) -> Result<(), Error> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Validation("profile manifest needs a parent".into()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(value.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    let result = if replace {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    };
+    result.map_err(|error| Error::Io(error.error))?;
+    Ok(())
+}
+
 /// Paths belonging to exactly one selected profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfilePaths {

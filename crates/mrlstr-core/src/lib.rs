@@ -1,18 +1,22 @@
 //! Shared local domain and storage foundation for Mr. Lister.
 //!
-//! Manifest validation, format policy, and the attributed commit seam with its
-//! tree-diff permission check are implemented; List/Item CRUD, the index, and
-//! history operations remain later M1 tickets.
+//! Profiles, Spaces, List/Field/Item CRUD, and moves use attributed Commits
+//! with tree-diff permission checks. Index projection, history operations,
+//! and the Context Entry API remain later M1 tickets.
 
 #![forbid(unsafe_code)]
 
 pub mod actor;
 pub mod commit;
+mod crud;
 pub mod document;
 pub mod domain;
 pub mod error;
 pub mod format;
+pub mod fractional;
 pub mod index;
+pub mod item;
+pub mod list;
 pub mod manifest;
 pub mod oid;
 pub mod permission;
@@ -27,13 +31,17 @@ pub use commit::{
     Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,
 };
 pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
-pub use domain::{GrantLevel, Item, Kind, List, Space};
+pub use domain::{GrantLevel, Kind};
 pub use error::Error;
 pub use format::FormatState;
+pub use item::{Item, ItemInput, ItemPatch, ListRef, MoveResult};
+pub use list::{List, ListInput, ListSchema};
 pub use manifest::{
     Author, CommitTemplate, FORMAT, Field, FieldType, ListManifest, ProfileManifest, SpaceManifest,
     SpaceReference,
 };
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
+pub use profile::Profile;
+pub use space::{Space, SpaceInput, SpaceSummary};
 pub use subject::{SubjectContext, render_subject};

@@ -465,6 +465,13 @@ pub struct Writer<'a> {
     clock: Clock,
 }
 
+struct Preflight {
+    repository: Repository,
+    parent: Option<git2::Oid>,
+    manifest: SpaceManifest,
+    signature: git2::Signature<'static>,
+}
+
 impl<'a> Writer<'a> {
     /// A Writer using the system clock.
     pub const fn new(space: &'a Space) -> Self {
@@ -479,6 +486,77 @@ impl<'a> Writer<'a> {
     pub const fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Validate a request without writing objects, files, index entries, or HEAD.
+    ///
+    /// Cross-Space operations call this on both sides before publication.
+    /// Publication repeats every check because external state can change.
+    ///
+    /// # Errors
+    /// The pre-publication errors of [`Self::commit`]: [`Error::Format`],
+    /// [`Error::DirtyWorktree`], [`Error::Validation`], [`Error::NotFound`],
+    /// [`Error::Permission`], [`Error::ConfirmationRequired`], and repository
+    /// or filesystem errors.
+    pub fn preflight(
+        &self,
+        actor: &Actor,
+        grant: &Grant,
+        request: &CommitRequest,
+    ) -> Result<(), Error> {
+        self.prepare(actor, grant, request).map(drop)
+    }
+
+    fn prepare(
+        &self,
+        actor: &Actor,
+        grant: &Grant,
+        request: &CommitRequest,
+    ) -> Result<Preflight, Error> {
+        let manifest = self.space.writable_manifest()?;
+        if self.space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
+            return Err(Error::Permission {
+                path: String::new(),
+                level: crate::RuleLevel::None,
+            });
+        }
+        subject::validate_subject(&request.subject)?;
+        check_sizes(&request.changes)?;
+        let signature = actor.signature(self.clock)?;
+        let repository = open_repository(self.space)?;
+        let parent = match repository.head() {
+            Ok(head) => Some(head.peel_to_commit()?.id()),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        let head = parent
+            .map(|id| repository.find_commit(id)?.tree())
+            .transpose()?;
+        if repository.head_detached()? {
+            return Err(Error::Validation("HEAD must be on a branch".into()));
+        }
+        ensure_clean(
+            &repository,
+            self.space.root(),
+            head.is_none(),
+            &request.changes,
+        )?;
+        validate_changes(self.space.root(), head.as_ref(), &request.changes)?;
+        reject_case_aliases(&repository, head.as_ref(), &request.changes)?;
+        check_space_manifest(&manifest, &request.changes)?;
+        let requested = requested_changes(head.as_ref(), &request.changes)?;
+        grant.check(&requested)?;
+        confirm_deletions(actor, &manifest, request, &requested)?;
+        if requested.is_empty() {
+            return Err(Error::Validation("no changes to commit".into()));
+        }
+        drop(head);
+        Ok(Preflight {
+            repository,
+            parent,
+            manifest,
+            signature,
+        })
     }
 
     /// Commit prepared changes as `actor` under `grant`; see the module docs
@@ -498,42 +576,15 @@ impl<'a> Writer<'a> {
         grant: &Grant,
         request: &CommitRequest,
     ) -> Result<WriteResult<Vec<PathChange>>, Error> {
-        // (a) format gate and immutable Space id
-        let manifest = self.space.writable_manifest()?;
-        // (a2) Grant scope: this Space and this Actor only
-        if self.space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
-            return Err(Error::Permission {
-                path: String::new(),
-                level: crate::RuleLevel::None,
-            });
-        }
-        subject::validate_subject(&request.subject)?;
-        check_sizes(&request.changes)?;
-        let signature = actor.signature(self.clock)?;
-        let repository = open_repository(self.space)?;
-        let head_commit = match repository.head() {
-            Ok(head) => Some(head.peel_to_commit()?),
-            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
-            Err(error) => return Err(error.into()),
-        };
-        if repository.head_detached()? {
-            return Err(Error::Validation("HEAD must be on a branch".into()));
-        }
+        let Preflight {
+            repository,
+            parent,
+            manifest,
+            signature,
+        } = self.prepare(actor, grant, request)?;
+        let head_commit = parent.map(|id| repository.find_commit(id)).transpose()?;
         let head_tree = head_commit.as_ref().map(git2::Commit::tree).transpose()?;
         let root = self.space.root();
-
-        // (b) dirty-worktree rule
-        ensure_clean(&repository, root, head_tree.is_none(), &request.changes)?;
-
-        // (c) path validation
-        validate_changes(root, head_tree.as_ref(), &request.changes)?;
-        reject_case_aliases(&repository, head_tree.as_ref(), &request.changes)?;
-        check_space_manifest(&manifest, &request.changes)?;
-
-        // (c2) fail early, before any object is written
-        let requested = requested_changes(head_tree.as_ref(), &request.changes)?;
-        grant.check(&requested)?;
-        confirm_deletions(actor, &manifest, request, &requested)?;
 
         // (d) candidate tree
         let candidate = candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;

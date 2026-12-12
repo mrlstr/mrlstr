@@ -12,6 +12,208 @@ use git2::{ObjectFormat, Repository};
 
 use crate::{Error, FORMAT, FormatState, ListManifest, SpaceManifest};
 
+/// Settings for a new Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceInput {
+    /// Human-readable name.
+    pub name: String,
+    /// Decorative icon.
+    pub icon: String,
+    /// Decorative color.
+    pub color: String,
+    /// Require confirmation for Agent deletions.
+    pub confirm_deletes: bool,
+}
+
+/// Profile discovery information for a Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    /// Stable identity.
+    pub id: ulid::Ulid,
+    /// Display name.
+    pub name: String,
+    /// Profile-scoped directory slug.
+    pub slug: String,
+    /// The Space or one of its Lists has a future format; it can be opened
+    /// and read, but not written.
+    pub read_only: bool,
+}
+
+/// Create a human-owned Space, publishing its root Commit before its Profile reference.
+///
+/// Failure can leave an orphan directory, but never a dangling Profile reference.
+/// The whole operation holds the Profile lock, so concurrent creates through
+/// any handle choose distinct slugs and keep every reference.
+///
+/// # Errors
+/// Returns [`Error::Permission`] for an Agent before any directory is
+/// created; filesystem or repository errors if the Profile cannot be locked
+/// or reread, or the Space cannot be reserved or initialized; any
+/// [`crate::Writer::commit`] error for the root Commit; and [`Error::Published`] when the root Commit is live but the Profile
+/// manifest could not be saved.
+pub fn create(
+    profile: &mut crate::profile::Profile,
+    input: SpaceInput,
+    actor: &crate::Actor,
+) -> Result<crate::WriteResult<Space>, Error> {
+    let id = ulid::Ulid::generate();
+    let grant = crate::Grant::implicit_human(id, actor.identity())?;
+    let lock = profile.lock()?;
+    let current = profile.current(&lock)?;
+    // A failed create can leave an unregistered directory; case-insensitive
+    // filesystems alias names that differ only by case.
+    let mut used: Vec<String> = current
+        .spaces
+        .iter()
+        .map(|space| space.slug.to_ascii_lowercase())
+        .collect();
+    for entry in fs::read_dir(&profile.paths().data)? {
+        let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "mrlstr.toml" && !name.starts_with('.') {
+            used.push(name);
+        }
+    }
+    let used: Vec<_> = used.iter().map(String::as_str).collect();
+    let slug = crate::slug::derive(&input.name, crate::slug::SlugKind::Space, &used);
+    let root = profile.paths().data.join(&slug);
+    let manifest = SpaceManifest {
+        format: FORMAT,
+        id,
+        name: input.name,
+        icon: input.icon,
+        color: input.color,
+        confirm_deletes: input.confirm_deletes,
+    };
+    let bytes = manifest.to_toml()?.into_bytes();
+    // Reserve the directory, including orphan paths not listed by the Profile.
+    fs::create_dir(&root)?;
+    crate::repository::init(&root)?;
+    fs::write(root.join("_space.toml"), &bytes)?;
+    let space = Space::open(&root)?;
+    let request = crate::CommitRequest::new(
+        crate::Op::InitSpace,
+        crate::SubjectContext::new(crate::Op::InitSpace, 1, &manifest.name).default_subject()?,
+        vec![crate::FileChange::Write {
+            path: "_space.toml".into(),
+            bytes,
+        }],
+    );
+    let result = crate::Writer::new(&space).commit(actor, &grant, &request)?;
+    let oid = crate::crud::single_commit(&result)?;
+    let reference = crate::SpaceReference {
+        name: manifest.name,
+        slug: slug.clone(),
+        path: slug.into(),
+    };
+    profile
+        .update_locked(&lock, |next| {
+            next.spaces.push(reference);
+            Ok(())
+        })
+        .map_err(|source| Error::Published {
+            oid,
+            batch: result.batch,
+            source: Box::new(source),
+        })?;
+    Ok(crate::WriteResult {
+        value: space,
+        batch: result.batch,
+        commits: result.commits,
+    })
+}
+
+/// Find a Space by manifest ULID rather than its mutable slug.
+///
+/// A human Actor may open any Space of its Profile and passes `None`. An
+/// Agent's handle is only opened on a granted repository (ADR 0004), so an
+/// Agent must present a Grant bound to itself and to `id`; that check runs
+/// before any Space is scanned, so a denial does not reveal whether `id` exists.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path and level `none` for an
+/// Agent without a matching Grant, [`Error::NotFound`] if no registered Space
+/// has `id`, and [`Error::Validation`], [`Error::Format`], repository, or
+/// filesystem errors for invalid Profile paths or Space repositories.
+pub fn open(
+    profile: &crate::profile::Profile,
+    id: ulid::Ulid,
+    actor: &crate::Actor,
+    grant: Option<&crate::Grant>,
+) -> Result<Space, Error> {
+    if actor.identity().kind() == crate::ActorKind::Agent
+        && !grant.is_some_and(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
+    {
+        return Err(Error::Permission {
+            path: String::new(),
+            level: crate::RuleLevel::None,
+        });
+    }
+    profile.manifest().validate_paths(&profile.paths().data)?;
+    for reference in &profile.manifest().spaces {
+        let space = Space::open(&profile.paths().data.join(&reference.path))?;
+        if identity(space.state()) == Some(id) {
+            return Ok(space);
+        }
+    }
+    Err(Error::NotFound)
+}
+
+/// Discover the Profile Spaces the Actor may open.
+///
+/// A human Actor sees every Space. An Agent sees only Spaces named by a Grant
+/// bound to that Agent; Grants bound to other Actors are ignored.
+///
+/// Discovery is a read, so future-format Spaces are listed with
+/// [`SpaceSummary::read_only`] set. A Space whose identity cannot be read (a
+/// missing or invalid repository or manifest, or an id that is not a
+/// canonical ULID) is skipped, so one damaged Space never hides the others.
+///
+/// # Errors
+/// Returns [`Error::Validation`] or filesystem errors for invalid Profile paths.
+pub fn list(
+    profile: &crate::profile::Profile,
+    actor: &crate::Actor,
+    grants: &[crate::Grant],
+) -> Result<Vec<SpaceSummary>, Error> {
+    profile.manifest().validate_paths(&profile.paths().data)?;
+    let human = actor.identity().kind() == crate::ActorKind::Human;
+    let granted = |id: ulid::Ulid| {
+        human
+            || grants
+                .iter()
+                .any(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
+    };
+    let mut summaries = vec![];
+    for reference in &profile.manifest().spaces {
+        let Ok(space) = Space::open(&profile.paths().data.join(&reference.path)) else {
+            continue;
+        };
+        let Some(id) = identity(space.state()) else {
+            continue;
+        };
+        if granted(id) {
+            summaries.push(SpaceSummary {
+                id,
+                name: reference.name.clone(),
+                slug: reference.slug.clone(),
+                read_only: space.is_read_only(),
+            });
+        }
+    }
+    Ok(summaries)
+}
+
+/// The Space ULID from a supported manifest or the raw `id` of a future one.
+fn identity(state: &FormatState<SpaceManifest>) -> Option<ulid::Ulid> {
+    match state {
+        FormatState::Supported(manifest) => Some(manifest.id),
+        FormatState::ReadOnly { raw, .. } => raw
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .and_then(|id| crate::domain::parse_canonical_ulid(id).ok()),
+    }
+}
+
 /// An opened SHA-256 Space repository with immutable format state.
 #[derive(Debug)]
 pub struct Space {
