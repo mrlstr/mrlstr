@@ -130,6 +130,19 @@ fn commit_actor_trailers() -> TestResult {
     assert_eq!(identity.kind(), ActorKind::Agent);
     assert_eq!(identity.ulid().to_string(), common::AGENT_ID);
     assert_eq!(ActorId::new(ActorKind::Agent, identity.ulid()), identity);
+    // The Commit Template reservation is validated with the subject rules.
+    mrlstr_core::manifest::validate_commit_template("{op}: {count} {kind} in {list}")?;
+    for template in [
+        "{actor}",
+        "{op}\n\nMrLstr-Actor: human:x",
+        "{op}\t{list}",
+        "{op",
+    ] {
+        assert!(
+            mrlstr_core::manifest::validate_commit_template(template).is_err(),
+            "{template:?}"
+        );
+    }
     for bad in [
         "robot:01JF0000000000000000000AGT",
         "agent:01jf0000000000000000000agt",
@@ -584,5 +597,66 @@ fn unborn_head_accepts_only_an_identical_space_manifest() -> TestResult {
             "still unborn"
         );
     }
+    Ok(())
+}
+#[test]
+fn detached_head_is_rejected() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let repo = fixture.repo()?;
+    let head = repo.head()?.peel_to_commit()?.id();
+    repo.set_head_detached(head)?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(
+        matches!(&result, Err(Error::Validation(message)) if message.contains("branch")),
+        "{result:?}"
+    );
+    assert_eq!(fixture.repo()?.head()?.peel_to_commit()?.id(), head);
+    assert!(!fixture.root().join("context").exists());
+    Ok(())
+}
+
+#[test]
+fn merge_in_progress_is_dirty() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let before = fixture.head()?;
+    fs::write(
+        fixture.root().join(".git").join("MERGE_HEAD"),
+        format!("{before}\n"),
+    )?;
+    assert_ne!(fixture.repo()?.state(), git2::RepositoryState::Clean);
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(matches!(result, Err(Error::DirtyWorktree)), "{result:?}");
+    assert_eq!(fixture.head()?, before);
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn symlink_in_a_requested_path_is_rejected() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let before = fixture.head()?;
+    let outside = tempfile::tempdir()?;
+    // `context` itself is outside the managed `context/` prefix, so the
+    // dirty-worktree rule lets it through and the symlink check must stop it.
+    common::link_dir(outside.path(), &fixture.root().join("context"))?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+    );
+    assert!(
+        matches!(&result, Err(Error::Validation(message)) if message.contains("symlink")),
+        "{result:?}"
+    );
+    assert_eq!(fixture.head()?, before);
+    assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     Ok(())
 }

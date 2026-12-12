@@ -128,10 +128,15 @@ fn pathspec_actual_tree_diff() -> TestResult {
         &write_grant,
         &request(Op::AddItems, vec![write(&new_item, item("Second"))]),
     )?;
-    fixture.assert_clean()
+    fixture.assert_clean()?;
+
+    implicit_human_grant_allows_every_managed_path()?;
+    rename_checks_both_old_and_new_paths()?;
+    deletion_is_checked()?;
+    grant_for_another_space_is_denied()
 }
 
-#[test]
+/// The human's implicit Grant writes every managed path, manifests included.
 fn implicit_human_grant_allows_every_managed_path() -> TestResult {
     let fixture = Fixture::with_list()?;
     let grant = human_grant();
@@ -158,7 +163,7 @@ fn implicit_human_grant_allows_every_managed_path() -> TestResult {
     fixture.assert_clean()
 }
 
-#[test]
+/// A rename is checked on both its old and new path.
 fn rename_checks_both_old_and_new_paths() -> TestResult {
     let fixture = Fixture::with_list()?;
     let human_grant = human_grant();
@@ -217,7 +222,7 @@ fn rename_checks_both_old_and_new_paths() -> TestResult {
     fixture.assert_clean()
 }
 
-#[test]
+/// A deletion is checked on the removed path.
 fn deletion_is_checked() -> TestResult {
     let fixture = Fixture::with_list()?;
     let head = fixture.head()?;
@@ -277,7 +282,7 @@ fn unchanged_bytes_produce_no_delta_and_are_not_checked() -> TestResult {
     assert_untouched(&fixture, &head_after, 3)
 }
 
-#[test]
+/// A Grant scoped to another Space is denied with an empty path.
 fn grant_for_another_space_is_denied() -> TestResult {
     let fixture = Fixture::with_list()?;
     let head = fixture.head()?;

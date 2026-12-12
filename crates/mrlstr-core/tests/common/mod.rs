@@ -151,3 +151,28 @@ impl Fixture {
 pub fn item_path(list: &str) -> String {
     format!("lists/{list}/items/{ITEM_ID}.md")
 }
+
+/// A directory symlink on Unix; a junction on Windows, which needs no
+/// privilege and which std reports as a symlink.
+pub fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()?
+            .status;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("mklink /J failed"))
+        }
+    }
+}
