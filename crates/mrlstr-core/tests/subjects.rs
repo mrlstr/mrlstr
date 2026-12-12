@@ -84,6 +84,29 @@ fn commit_template_render() -> Result<(), Error> {
 }
 
 #[test]
+fn template_validation_rejects_what_subject_validation_rejects() -> Result<(), Error> {
+    for character in [
+        '\t', '\n', '\r', '\0', '\u{7f}', '\u{85}', '\u{9f}', '\u{2028}', '\u{2029}', '\u{feff}',
+    ] {
+        let template = format!("{{op}}{character}{{list}}");
+        assert!(
+            mrlstr_core::manifest::validate_commit_template(&template).is_err(),
+            "template with {character:?}"
+        );
+        assert!(
+            mrlstr_core::subject::validate_subject(&format!("a{character}b")).is_err(),
+            "subject with {character:?}"
+        );
+        let mut list = ListManifest::parse(
+            "format = 1\nid = \"01ARZ3NDEKTSV4RRFFQ69G5FAX\"\nkind = \"table\"\nname = \"Reading\"\n\n[commit]\ntemplate = \"{op}\"\n",
+        )?;
+        list.commit.as_mut().ok_or(Error::NotFound)?.template = template;
+        assert!(list.validate().is_err(), "saved {character:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn list_manifest_template_renders_through_the_public_function() -> Result<(), Error> {
     let list = ListManifest::parse(
         "format = 1\nid = \"01ARZ3NDEKTSV4RRFFQ69G5FAX\"\nkind = \"table\"\nname = \"Reading\"\n\n[commit]\ntemplate = \"{op}: {count} items in {list}\"\n",

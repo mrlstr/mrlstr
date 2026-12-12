@@ -242,7 +242,7 @@ not implemented attribution shortcuts.
 ### Commit messages and Commit Templates
 
 ```text
-{op}: {count} {kind} in {list}
+{op}: {count} {object} in {list}
 
 MrLstr-Actor: human:<profile-ulid> | agent:<agent-ulid>
 MrLstr-Batch: <batch-ulid>
@@ -252,8 +252,10 @@ MrLstr-Op: <op>
 The Actor trailer has exactly one identity (the `|` above denotes alternatives).
 Every core Commit, including initial creation and migration, has all three
 trailers. `Approved-By` is reserved for later approval and omitted in M1.
-For non-List operations use the Space name as `{list}` and the operation's
-object category as `{kind}`; `{count}` counts changed logical objects.
+Default subject: `{op}: {count} {object} in {list}` where `{object}` is the
+singular/plural object category; in Commit Templates `{kind}` is the List Kind
+for List operations and the object category otherwise. For non-List operations
+use the Space name as `{list}`; `{count}` counts changed logical objects.
 
 M1 `MrLstr-Op` vocabulary:
 `init_space`, `create_list`, `update_list_schema`, `rename_list`, `delete_list`,
@@ -262,9 +264,12 @@ M1 `MrLstr-Op` vocabulary:
 
 A List's Commit Template overrides only the subject. Placeholders are `{op}`,
 `{count}`, `{kind}`, `{list}`, `{title}`; they mean operation code, changed Item
-count, List Kind, List name, and sole Item title respectively. For more than one
+count, List Kind (object category for non-List operations), List name, and sole
+Item title respectively. For more than one
 Item `{title}` is empty. On schema save reject unknown placeholders, malformed
-braces, empty subjects, and CR/LF/NUL; values cannot inject a newline.
+braces, empty subjects, and every character a subject may not contain (C0/C1
+controls including tab and U+0085, U+2028, U+2029, U+FEFF), so a saved template
+never fails at render time; values cannot inject a newline.
 Trailers are never templatable. Mixed-List/history operations use the default
 subject. M1 validates and preserves the reservation; applying custom subjects
 may be enabled without a format change, but is not a milestone gate.

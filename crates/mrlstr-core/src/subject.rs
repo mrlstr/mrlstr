@@ -2,9 +2,11 @@
 //!
 //! The default subject is `{op}: {count} {object} in {list}`, where `object`
 //! is the Op's object category, singular for one object and plural otherwise
-//! (`add_items: 3 items in Reading`). A List's Commit Template may replace the
-//! subject; trailers are never templatable. Rendering is a function callers
-//! opt into; the commit seam never applies a template on its own.
+//! (`add_items: 3 items in Reading`). In Commit Templates `{kind}` is the List
+//! Kind for List operations and the object category otherwise. A List's Commit
+//! Template may replace the subject; trailers are never templatable. Rendering
+//! is a function callers opt into; the commit seam never applies a template on
+//! its own.
 
 use crate::{Error, Kind, commit::Op, manifest};
 
@@ -72,13 +74,13 @@ impl SubjectContext {
 
 /// Render a Commit Template subject.
 ///
-/// Placeholder values cannot inject line breaks: control and line-separator
-/// characters in `{list}` and `{title}` become spaces. `{title}` is empty when
+/// Placeholder values cannot inject line breaks: control, separator, and
+/// byte-order-mark characters in `{list}` and `{title}` become spaces. `{title}` is empty when
 /// more than one Item changed.
 ///
 /// # Errors
 /// Returns [`Error::Validation`] for malformed braces, unknown placeholders,
-/// CR/LF/NUL in the template, or a blank rendered subject.
+/// characters [`validate_subject`] rejects, or a blank rendered subject.
 pub fn render_subject(template: &str, context: &SubjectContext) -> Result<String, Error> {
     manifest::validate_commit_template(template)?;
     let mut output = String::new();
@@ -96,14 +98,15 @@ pub fn render_subject(template: &str, context: &SubjectContext) -> Result<String
     finish(&output)
 }
 
-/// Check that a subject is one nonblank, trimmed line without control characters.
+/// Check that a subject is one nonblank, trimmed line without control
+/// characters, line or paragraph separators, or a byte-order mark.
 ///
 /// # Errors
 /// Returns [`Error::Validation`] otherwise.
 pub fn validate_subject(subject: &str) -> Result<(), Error> {
     if manifest::is_blank(subject)
         || subject.trim() != subject
-        || subject.chars().any(is_line_breaking)
+        || subject.chars().any(is_forbidden_in_subject)
     {
         return Err(Error::Validation(
             "commit subject must be one nonblank trimmed line without control characters".into(),
@@ -118,15 +121,18 @@ fn finish(subject: &str) -> Result<String, Error> {
     Ok(subject)
 }
 
-fn is_line_breaking(character: char) -> bool {
-    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+/// Characters no subject or Commit Template may contain: every C0/C1 control
+/// (including tab and U+0085), the Unicode line and paragraph separators, and
+/// the byte-order mark.
+pub(crate) fn is_forbidden_in_subject(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}' | '\u{feff}')
 }
 
 fn single_line(value: &str) -> String {
     value
         .chars()
         .map(|character| {
-            if is_line_breaking(character) {
+            if is_forbidden_in_subject(character) {
                 ' '
             } else {
                 character
