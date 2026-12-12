@@ -25,16 +25,19 @@ pub struct ItemInput {
     pub body: String,
 }
 
-/// Partial replacement; Field map None unsets a key, Some sets it.
+/// Partial replacement; an outer None keeps a value.
+///
+/// For `done` and each `fields` entry, `Some(None)` (or a None map value)
+/// unsets the value and `Some(Some(v))` sets it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemPatch {
     /// Stable Item identity.
     pub id: Ulid,
     /// Optional replacement title.
     pub title: Option<String>,
-    /// Optional replacement completion value.
-    pub done: Option<bool>,
-    /// Optional replacement ordering key.
+    /// Set (`Some(Some(_))`) or clear (`Some(None)`) Checklist completion.
+    pub done: Option<Option<bool>>,
+    /// Optional replacement base-62 fractional ordering key.
     pub sort: Option<String>,
     /// Optional replacement notes.
     pub body: Option<String>,
@@ -84,6 +87,11 @@ pub struct MoveResult {
 ///
 /// Each Item is checked by its own path, so Items stay listable when the
 /// List manifest is denied; Items below Read are omitted.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List,
+/// [`Error::Validation`] for an invalid Item or filename, and filesystem errors.
 pub fn all(space: &Space, list_id: Ulid, actor: &Actor, grant: &Grant) -> Result<Vec<Item>, Error> {
     let list = list::resolve(space, list_id, actor, grant)?;
     let mut items = vec![];
@@ -96,6 +104,13 @@ pub fn all(space: &Space, list_id: Ulid, actor: &Actor, grant: &Grant) -> Result
 }
 
 /// Read one Item and verify its filename identity.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::Permission`] naming the Item path when it is
+/// below Read, [`Error::NotFound`] for an unknown List or Item, and
+/// [`Error::Validation`] for an invalid Item or a ULID that does not match
+/// its filename.
 pub fn get(
     space: &Space,
     list_id: Ulid,
@@ -105,23 +120,13 @@ pub fn get(
 ) -> Result<Item, Error> {
     let list = list::resolve(space, list_id, actor, grant)?;
     crud::require_read(grant, &list.item_path(id))?;
-    read(space, &list, id)
-}
-
-fn read(space: &Space, list: &list::List, id: Ulid) -> Result<Item, Error> {
-    let item = ItemDocument::parse(
-        &crud::read(space.root(), &list.item_path(id))?,
-        &list.manifest,
-    )?;
-    if item.id != id {
-        return Err(Error::Validation(
-            "Item ULID does not match filename".into(),
-        ));
-    }
-    Ok(item)
+    crud::read_item(space, &list, id)
 }
 
 /// Add Items after the current last sort key in one Commit.
+///
+/// # Errors
+/// As [`add_with_clock`].
 pub fn add(
     space: &Space,
     list_id: Ulid,
@@ -133,6 +138,15 @@ pub fn add(
 }
 
 /// Add Items using the same injected clock for creation times and Commit signatures.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List, and
+/// [`Error::Validation`] for invalid Items, secret Field values, or an
+/// exhausted sort key range.
+/// Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::Permission`] for a denied path of the actual diff and
+/// [`Error::Published`] after publication.
 pub fn add_with_clock(
     space: &Space,
     list_id: Ulid,
@@ -143,7 +157,14 @@ pub fn add_with_clock(
 ) -> Result<WriteResult<Vec<Item>>, Error> {
     let list = list::resolve(space, list_id, actor, grant)?;
     let existing = list::documents(space, &list)?;
-    let mut previous_key = existing.last().map(|item| item.sort.clone());
+    // A hand-edited file may hold a key outside base-62; append after the
+    // greatest valid key instead of failing every later add.
+    let mut previous_key = existing
+        .iter()
+        .map(|item| item.sort.as_str())
+        .filter(|key| fractional::validate(key).is_ok())
+        .max()
+        .map(str::to_owned);
     let signature = actor.signature(clock)?;
     let created = jiff::Timestamp::from_second(signature.when().seconds())
         .map_err(|error| Error::Validation(error.to_string()))?
@@ -184,6 +205,15 @@ pub fn add_with_clock(
 }
 
 /// Apply patches atomically; identical bytes return Validation without a Commit.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List or Item, and
+/// [`Error::Validation`] for duplicate ULIDs, a `sort` that is not a base-62
+/// fractional key, secret or unknown Field values, an invalid result, or no
+/// changes. Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::Permission`] for a denied path of the actual diff and
+/// [`Error::Published`] after publication.
 pub fn update(
     space: &Space,
     list_id: Ulid,
@@ -199,14 +229,16 @@ pub fn update(
         if !seen.insert(patch.id) {
             return Err(Error::Validation("duplicate Item ULID in update".into()));
         }
-        let mut item = read(space, &list, patch.id)?;
+        let mut item = crud::read_item(space, &list, patch.id)?;
         if let Some(title) = patch.title {
             item.title = title;
         }
         if let Some(done) = patch.done {
-            item.done = Some(done);
+            item.done = done;
         }
         if let Some(sort) = patch.sort {
+            fractional::validate(&sort)
+                .map_err(|_| Error::Validation("sort must be a base-62 fractional key".into()))?;
             item.sort = sort;
         }
         if let Some(body) = patch.body {
@@ -241,6 +273,12 @@ pub fn update(
 }
 
 /// Delete selected Items in one Commit; Agent confirmation is enforced by Writer.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, and [`Error::NotFound`] for an unknown List or Item.
+/// Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::ConfirmationRequired`] for an unconfirmed Agent deletion.
 pub fn delete(
     space: &Space,
     list_id: Ulid,
@@ -251,7 +289,7 @@ pub fn delete(
     let list = list::resolve(space, list_id, actor, grant)?;
     let mut changes = vec![];
     for id in ids {
-        read(space, &list, *id)?;
+        crud::read_item(space, &list, *id)?;
         changes.push(FileChange::Delete {
             path: list.item_path(*id),
         });
@@ -282,6 +320,15 @@ fn reject_secret_writes<'a>(values: impl IntoIterator<Item = &'a FieldValue>) ->
 ///
 /// Both Writers preflight before either publishes. After publication, failures
 /// return partial progress and diagnostics rather than pretending to roll back.
+///
+/// # Errors
+/// Before publication: [`Error::Validation`] for a move onto the same List,
+/// duplicate ULIDs, or Items invalid under the target schema;
+/// [`Error::Permission`] without an Actor-bound Grant for either Space;
+/// [`Error::NotFound`] for an unknown Space, List, or Item;
+/// [`Error::Conflict`] when a target Item already has a moved ULID; and any
+/// [`crate::Writer::preflight`] error for either side. A failure after a
+/// Commit is published is reported in [`MoveResult::failure`], not as `Err`.
 pub fn move_to(
     profile: &Profile,
     from: ListRef,
@@ -331,7 +378,7 @@ pub fn move_to(
     let mut copied = vec![];
     let mut deleted = vec![];
     for id in ids {
-        let item = read(&source, &source_list, *id)?;
+        let item = crud::read_item(&source, &source_list, *id)?;
         let bytes = item.to_markdown(&source_list.manifest)?;
         let item = ItemDocument::parse(&bytes, &target_list.manifest)?;
         let bytes = item.to_markdown(&target_list.manifest)?.into_bytes();
@@ -359,10 +406,11 @@ pub fn move_to(
     );
     if from.space_id == to.space_id {
         let result = Writer::new(&source).commit(actor, source_grant, &copy)?;
+        let oid = crud::single_commit(&result)?;
         return Ok(MoveResult {
             batch: result.batch,
-            copied: Some(result.commits[0].clone()),
-            deleted: Some(result.commits[0].clone()),
+            copied: Some(oid.clone()),
+            deleted: Some(oid),
             partial: false,
             failure: None,
         });
@@ -399,7 +447,7 @@ fn publish_move(
     delete: &CommitRequest,
 ) -> Result<MoveResult, Error> {
     let copied = match target.commit(actor, target_grant, copy) {
-        Ok(result) => result.commits[0].clone(),
+        Ok(result) => crud::single_commit(&result)?,
         Err(error @ Error::Published { .. }) => {
             let Error::Published { oid, .. } = &error else {
                 unreachable!()
@@ -421,8 +469,11 @@ fn publish_move(
         partial: false,
         failure: None,
     };
-    match source.commit(actor, source_grant, delete) {
-        Ok(deleted) => result.deleted = Some(deleted.commits[0].clone()),
+    match source
+        .commit(actor, source_grant, delete)
+        .and_then(|deleted| crud::single_commit(&deleted))
+    {
+        Ok(deleted) => result.deleted = Some(deleted),
         Err(error) => {
             if let Error::Published { oid, .. } = &error {
                 result.deleted = Some(oid.clone());

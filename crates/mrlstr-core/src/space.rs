@@ -39,6 +39,13 @@ pub struct SpaceSummary {
 /// Create a human-owned Space, publishing its root Commit before its Profile reference.
 ///
 /// Failure can leave an orphan directory, but never a dangling Profile reference.
+///
+/// # Errors
+/// Returns [`Error::Permission`] for an Agent before any directory is
+/// created; filesystem or repository errors if the Space cannot be reserved
+/// or initialized; any [`crate::Writer::commit`] error for the root Commit;
+/// and [`Error::Published`] when the root Commit is live but the Profile
+/// manifest could not be saved.
 pub fn create(
     profile: &mut crate::profile::Profile,
     input: SpaceInput,
@@ -47,11 +54,20 @@ pub fn create(
     let id = ulid::Ulid::generate();
     let grant = crate::Grant::implicit_human(id, actor.identity())?;
     let mut next = profile.manifest().clone();
-    let used: Vec<_> = next
+    // A failed create can leave an unregistered directory; case-insensitive
+    // filesystems alias names that differ only by case.
+    let mut used: Vec<String> = next
         .spaces
         .iter()
-        .map(|space| space.slug.as_str())
+        .map(|space| space.slug.to_ascii_lowercase())
         .collect();
+    for entry in fs::read_dir(&profile.paths().data)? {
+        let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "mrlstr.toml" && !name.starts_with('.') {
+            used.push(name);
+        }
+    }
+    let used: Vec<_> = used.iter().map(String::as_str).collect();
     let slug = crate::slug::derive(&input.name, crate::slug::SlugKind::Space, &used);
     let root = profile.paths().data.join(&slug);
     let manifest = SpaceManifest {
@@ -77,13 +93,14 @@ pub fn create(
         }],
     );
     let result = crate::Writer::new(&space).commit(actor, &grant, &request)?;
+    let oid = crate::crud::single_commit(&result)?;
     next.spaces.push(crate::SpaceReference {
         name: manifest.name,
         slug: slug.clone(),
         path: slug.into(),
     });
     profile.save(next).map_err(|source| Error::Published {
-        oid: result.commits[0].clone(),
+        oid,
         batch: result.batch,
         source: Box::new(source),
     })?;

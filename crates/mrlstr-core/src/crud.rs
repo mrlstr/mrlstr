@@ -1,7 +1,7 @@
 //! Shared filesystem boundary for unindexed CRUD.
 use crate::{
-    Actor, CommitRequest, Error, FileChange, Grant, RuleLevel, SubjectContext, WriteResult, Writer,
-    space::Space,
+    Actor, CommitRequest, Error, FileChange, Grant, ItemDocument, Oid, RuleLevel, SubjectContext,
+    WriteResult, Writer, list::List, space::Space,
 };
 use std::{
     fs,
@@ -89,6 +89,34 @@ pub(crate) fn read(root: &Path, relative: &str) -> Result<String, Error> {
             error.into()
         }
     })
+}
+
+/// Read one Item and require the ULID in its front matter to match its filename.
+pub(crate) fn read_item(space: &Space, list: &List, id: ulid::Ulid) -> Result<ItemDocument, Error> {
+    let item = ItemDocument::parse(&read(space.root(), &list.item_path(id))?, &list.manifest)?;
+    if item.id != id {
+        return Err(Error::Validation(
+            "Item ULID does not match filename".into(),
+        ));
+    }
+    Ok(item)
+}
+
+/// The ULID an `items/<ULID>.md` filename names.
+pub(crate) fn item_filename_id(name: &str) -> Result<ulid::Ulid, Error> {
+    let id = name
+        .strip_suffix(".md")
+        .ok_or_else(|| Error::Validation("invalid Item filename".into()))?;
+    crate::domain::parse_canonical_ulid(id)
+}
+
+/// The one Commit a single-Space write publishes.
+pub(crate) fn single_commit<T>(result: &WriteResult<T>) -> Result<Oid, Error> {
+    result
+        .commits
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Validation("writer published no commit".into()))
 }
 
 pub(crate) fn write(path: String, bytes: String) -> FileChange {

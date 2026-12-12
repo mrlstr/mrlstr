@@ -2,7 +2,7 @@
 use crate::Error;
 const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-fn validate(key: &str) -> Result<(), Error> {
+pub(crate) fn validate(key: &str) -> Result<(), Error> {
     if key.is_empty() || !key.bytes().all(|byte| DIGITS.contains(&byte)) {
         return Err(Error::Validation(
             "fractional key must be nonempty base-62".into(),
@@ -14,6 +14,11 @@ fn validate(key: &str) -> Result<(), Error> {
 /// Return a key strictly between bounds; absent bounds mean unbounded.
 ///
 /// Adjacent finite strings such as `a` and `a0` have no base-62 midpoint.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for an empty or non-base-62 bound, bounds
+/// that do not increase, bounds with no key between them, or an exhausted
+/// append range.
 pub fn between(before: Option<&str>, after: Option<&str>) -> Result<String, Error> {
     for key in before.into_iter().chain(after) {
         validate(key)?;

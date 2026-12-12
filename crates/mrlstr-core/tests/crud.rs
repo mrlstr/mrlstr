@@ -260,7 +260,7 @@ fn item_patches_set_unset_sort_and_compatible_schema_types() -> TestResult {
             "link".into(),
             Some(FieldValue::Text("https://example.invalid".into())),
         )]),
-        done: Some(true),
+        done: Some(Some(true)),
         body: Some("Notes\r\n".into()),
         sort: Some("ZV".into()),
         ..ItemPatch::new(items[1].id)
@@ -679,4 +679,134 @@ fn agent_space_discovery_requires_a_bound_grant() -> TestResult {
     )));
     assert_eq!(space::open(&profile, b, &human, None)?.id(), Some(b));
     Ok(())
+}
+
+#[test]
+fn sort_patches_must_be_base62_fractional_keys() -> TestResult {
+    use mrlstr_core::{ItemPatch, item};
+    let fixture = common::Fixture::with_list()?;
+    let list_id = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    let id = common::ITEM_ID.parse()?;
+    let before = fixture.head()?;
+    let result = item::update(
+        &fixture.space,
+        list_id,
+        vec![ItemPatch {
+            sort: Some("a-".into()),
+            ..ItemPatch::new(id)
+        }],
+        &common::human(),
+        &common::human_grant(),
+    );
+    assert!(
+        matches!(result, Err(Error::Validation(ref message)) if message == "sort must be a base-62 fractional key"),
+        "{result:?}"
+    );
+    assert_eq!(fixture.head()?, before);
+    fixture.assert_clean()
+}
+
+#[test]
+fn add_skips_hand_edited_non_base62_sort_keys() -> TestResult {
+    use mrlstr_core::{ItemInput, item};
+    let fixture = common::Fixture::with_list()?;
+    let list_id = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    let hand_edited = "01ARZ3NDEKTSV4RRFFQ69G5FB2";
+    let bytes = String::from_utf8(common::item("Edited"))?
+        .replace(common::ITEM_ID, hand_edited)
+        .replace("sort: \"a0\"", "sort: \"zz~\"");
+    fixture.writer().commit(
+        &common::human(),
+        &common::human_grant(),
+        &common::request(
+            mrlstr_core::Op::AddItems,
+            vec![common::write(
+                &format!("lists/reading/items/{hand_edited}.md"),
+                bytes,
+            )],
+        ),
+    )?;
+    let input = || {
+        vec![ItemInput {
+            title: "Next".into(),
+            ..ItemInput::default()
+        }]
+    };
+    let actor = common::human();
+    let grant = common::human_grant();
+    let added = item::add(&fixture.space, list_id, input(), &actor, &grant)?;
+    assert_eq!(
+        added.value[0].sort, "a1",
+        "appends after the greatest valid key"
+    );
+
+    // With no valid key left, ordering starts fresh instead of failing.
+    let ids: Vec<_> = item::all(&fixture.space, list_id, &actor, &grant)?
+        .into_iter()
+        .map(|item| item.id)
+        .filter(|id| id.to_string() != hand_edited)
+        .collect();
+    item::delete(&fixture.space, list_id, &ids, &actor, &grant)?;
+    let added = item::add(&fixture.space, list_id, input(), &actor, &grant)?;
+    assert_eq!(added.value[0].sort, "a0");
+    fixture.assert_clean()
+}
+
+#[test]
+fn space_slugs_avoid_unregistered_directories() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut profile = profile::create(
+        dir.path(),
+        Author {
+            name: "Alex".into(),
+            email: "alex@laptop".into(),
+        },
+    )?;
+    let actor = Actor::human(profile.manifest());
+    std::fs::create_dir(dir.path().join("reading"))?;
+    std::fs::create_dir(dir.path().join("READING-2"))?;
+    let created = space::create(
+        &mut profile,
+        SpaceInput {
+            name: "Reading".into(),
+            icon: String::new(),
+            color: String::new(),
+            confirm_deletes: true,
+        },
+        &actor,
+    )?;
+    assert_eq!(profile.manifest().spaces[0].slug, "reading-3");
+    assert!(created.value.root().ends_with("reading-3"));
+    Ok(())
+}
+
+#[test]
+fn done_patches_set_and_clear_completion() -> TestResult {
+    use mrlstr_core::{ItemPatch, item};
+    let fixture = common::Fixture::with_list()?;
+    let list_id = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    let id = common::ITEM_ID.parse()?;
+    let actor = common::human();
+    let grant = common::human_grant();
+    let patch = |done| ItemPatch {
+        done: Some(done),
+        ..ItemPatch::new(id)
+    };
+    item::update(
+        &fixture.space,
+        list_id,
+        vec![patch(Some(true))],
+        &actor,
+        &grant,
+    )?;
+    assert_eq!(
+        item::get(&fixture.space, list_id, id, &actor, &grant)?.done,
+        Some(true)
+    );
+    item::update(&fixture.space, list_id, vec![patch(None)], &actor, &grant)?;
+    assert_eq!(
+        item::get(&fixture.space, list_id, id, &actor, &grant)?.done,
+        None
+    );
+    fixture.assert_clean()
 }

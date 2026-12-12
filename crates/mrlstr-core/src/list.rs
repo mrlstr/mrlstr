@@ -53,6 +53,11 @@ impl List {
 ///
 /// Lists whose `_list.toml` is below Read are omitted rather than reported, so
 /// the result reveals nothing about denied paths.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::Validation`] for an invalid slug, manifest, or
+/// duplicate List ULID, and filesystem errors.
 pub fn all(space: &Space, actor: &Actor, grant: &Grant) -> Result<Vec<List>, Error> {
     crud::authorize(space, actor, grant)?;
     let mut readable = vec![];
@@ -65,6 +70,10 @@ pub fn all(space: &Space, actor: &Actor, grant: &Grant) -> Result<Vec<List>, Err
 }
 
 /// Resolve a List by ULID, never by its mutable name.
+///
+/// # Errors
+/// As [`all`], plus [`Error::NotFound`] for an unknown ULID and
+/// [`Error::Permission`] naming `_list.toml` when it is below Read.
 pub fn get(space: &Space, id: Ulid, actor: &Actor, grant: &Grant) -> Result<List, Error> {
     let list = resolve(space, id, actor, grant)?;
     crud::require_read(grant, &list.manifest_path())?;
@@ -108,6 +117,13 @@ pub(crate) fn manifests(space: &Space) -> Result<Vec<List>, Error> {
 }
 
 /// Create one List and its Fields in one Commit.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, and [`Error::Validation`] for an invalid schema.
+/// Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::Permission`] for a denied path of the actual diff and
+/// [`Error::Published`] after publication.
 pub fn create(
     space: &Space,
     input: ListInput,
@@ -147,6 +163,15 @@ pub fn create(
 ///
 /// Removed keys disappear in the same Commit. Type changes parse the existing
 /// serialized scalar/array under the new declaration, without lossy coercions.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List, and
+/// [`Error::Validation`] for an invalid schema, a newly secret Field, or an
+/// Item value incompatible with the new Field types.
+/// Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::Permission`] for a denied path of the actual diff and
+/// [`Error::Published`] after publication.
 pub fn update_schema(
     space: &Space,
     id: Ulid,
@@ -208,6 +233,14 @@ pub fn update_schema(
 }
 
 /// Rename the manifest and every Item path together, preserving all ULIDs.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List, and
+/// [`Error::Validation`] for an invalid name or Item.
+/// Also returns any [`crate::Writer::commit`] error, including
+/// [`Error::Permission`] for a denied path of the actual diff and
+/// [`Error::Published`] after publication.
 pub fn rename(
     space: &Space,
     id: Ulid,
@@ -254,6 +287,13 @@ pub fn rename(
 }
 
 /// Delete one List and all its Items in one permission-checked Commit.
+///
+/// # Errors
+/// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
+/// this Space and Actor, [`Error::NotFound`] for an unknown List, and
+/// [`Error::Validation`] for an invalid Item. Also returns any
+/// [`crate::Writer::commit`] error, including [`Error::ConfirmationRequired`]
+/// for an unconfirmed Agent deletion.
 pub fn delete(
     space: &Space,
     id: Ulid,
@@ -282,20 +322,11 @@ pub fn delete(
 pub(crate) fn documents(space: &Space, list: &List) -> Result<Vec<ItemDocument>, Error> {
     let mut items = vec![];
     for name in crud::entries(space.root(), &format!("lists/{}/items", list.slug))? {
-        let id = name
-            .strip_suffix(".md")
-            .ok_or_else(|| Error::Validation("invalid Item filename".into()))?;
-        let id = crate::domain::parse_canonical_ulid(id)?;
-        let item = ItemDocument::parse(
-            &crud::read(space.root(), &list.item_path(id))?,
-            &list.manifest,
-        )?;
-        if item.id != id {
-            return Err(Error::Validation(
-                "Item ULID does not match filename".into(),
-            ));
-        }
-        items.push(item);
+        items.push(crud::read_item(
+            space,
+            list,
+            crud::item_filename_id(&name)?,
+        )?);
     }
     items.sort_by(|a, b| a.sort.cmp(&b.sort).then(a.id.cmp(&b.id)));
     Ok(items)

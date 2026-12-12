@@ -35,6 +35,11 @@ impl Profile {
 }
 
 /// Create a new Profile with explicit human attribution, never overwriting one.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for author settings that cannot form a Git
+/// signature or for an existing Profile, and filesystem errors if the
+/// manifest cannot be written; otherwise as [`open`].
 pub fn create(path: &Path, author: Author) -> Result<Profile, Error> {
     let manifest = ProfileManifest {
         format: FORMAT,
@@ -55,6 +60,11 @@ pub fn create(path: &Path, author: Author) -> Result<Profile, Error> {
 }
 
 /// Open existing Profile settings; a missing manifest is not implicitly created.
+///
+/// # Errors
+/// Returns [`Error::NotFound`] without a `mrlstr.toml`, [`Error::Validation`]
+/// or [`Error::Format`] for an invalid manifest, invalid Space paths, or an
+/// unavailable home directory, and filesystem errors otherwise.
 pub fn open(path: &Path, _actor: &Actor) -> Result<Profile, Error> {
     let input = std::fs::read_to_string(path.join("mrlstr.toml")).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

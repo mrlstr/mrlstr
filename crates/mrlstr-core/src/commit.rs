@@ -492,6 +492,12 @@ impl<'a> Writer<'a> {
     ///
     /// Cross-Space operations call this on both sides before publication.
     /// Publication repeats every check because external state can change.
+    ///
+    /// # Errors
+    /// The pre-publication errors of [`Self::commit`]: [`Error::Format`],
+    /// [`Error::DirtyWorktree`], [`Error::Validation`], [`Error::NotFound`],
+    /// [`Error::Permission`], [`Error::ConfirmationRequired`], and repository
+    /// or filesystem errors.
     pub fn preflight(
         &self,
         actor: &Actor,
