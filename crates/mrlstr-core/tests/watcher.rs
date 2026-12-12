@@ -100,6 +100,7 @@ impl Fixture {
         WatcherConfig {
             debounce: Duration::from_millis(50),
             spaces: vec![],
+            ..WatcherConfig::default()
         }
     }
 
@@ -137,6 +138,69 @@ impl Fixture {
         Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
             .add_path(self.space.root().join(&self.path))
     }
+}
+
+#[test]
+fn drop_while_index_locked_returns_immediately() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (watcher, _) = fixture.watch()?;
+    let guard = fixture.index.lock().map_err(|_| "poisoned index")?;
+    watcher.inject(Ok(fixture.touched()));
+    std::thread::sleep(Duration::from_millis(150));
+    let (done, completed) = mpsc::channel();
+    let dropping = std::thread::spawn(move || {
+        drop(watcher);
+        let _ = done.send(());
+    });
+    let result = completed.recv_timeout(Duration::from_secs(1));
+    drop(guard);
+    dropping.join().map_err(|_| "drop panicked")?;
+    result?;
+    Ok(())
+}
+
+#[test]
+fn stop_while_index_locked_does_not_deadlock() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (watcher, _) = fixture.watch()?;
+    let guard = fixture.index.lock().map_err(|_| "poisoned index")?;
+    watcher.inject(Ok(fixture.touched()));
+    std::thread::sleep(Duration::from_millis(150));
+    let (done, completed) = mpsc::channel();
+    let stopping = std::thread::spawn(move || {
+        let result = watcher.stop();
+        let _ = done.send(result);
+    });
+    let result = completed.recv_timeout(Duration::from_secs(1));
+    drop(guard);
+    stopping.join().map_err(|_| "stop panicked")?;
+    result??;
+    Ok(())
+}
+
+#[test]
+fn slow_subscribers_are_bounded_and_report_lag() -> TestResult {
+    let fixture = Fixture::new()?;
+    let watcher = Watcher::start(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        WatcherConfig {
+            subscription_capacity: 2,
+            ..Fixture::config()
+        },
+    )?;
+    let slow = watcher.subscribe();
+    let fast = watcher.subscribe();
+    for _ in 0..100 {
+        watcher.inject(Ok(fixture.touched()));
+        receive(&fast)?;
+    }
+    let queued: Vec<_> = slow.try_iter().collect();
+    assert_eq!(queued.len(), 2);
+    watcher.inject(Ok(fixture.touched()));
+    assert_eq!(receive(&slow)?.dropped_since_last, 98);
+    watcher.stop()?;
+    Ok(())
 }
 
 fn receive(events: &mpsc::Receiver<WatcherEvent>) -> TestResult<WatcherEvent> {

@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -40,6 +40,8 @@ pub struct WatcherConfig {
     pub debounce: Duration,
     /// Empty selects all Spaces currently registered in the Profile.
     pub spaces: Vec<Ulid>,
+    /// Maximum queued events per subscription; defaults to 64 (minimum one).
+    pub subscription_capacity: usize,
 }
 
 impl Default for WatcherConfig {
@@ -47,6 +49,7 @@ impl Default for WatcherConfig {
         Self {
             debounce: Duration::from_millis(100),
             spaces: Vec::new(),
+            subscription_capacity: 64,
         }
     }
 }
@@ -60,6 +63,8 @@ pub struct WatcherEvent {
     pub report: SyncReport,
     /// Per-Space flush number, starting at one; failed flushes also count.
     pub generation: u64,
+    /// New events dropped since the previous successful delivery to this subscriber.
+    pub dropped_since_last: u64,
 }
 
 /// A recoverable stream or projection failure; later edits can repair the files.
@@ -69,6 +74,8 @@ pub struct WatcherFailure {
     pub space_id: Option<Ulid>,
     /// Failure with its original source chain.
     pub error: Arc<WatcherError>,
+    /// Failures dropped since the previous successful delivery to this subscriber.
+    pub dropped_since_last: u64,
 }
 
 #[derive(Debug)]
@@ -84,11 +91,33 @@ struct Pending {
     rebuild: bool,
 }
 
+#[derive(Debug)]
+struct Subscriber<T> {
+    sender: mpsc::SyncSender<T>,
+    dropped: u64,
+}
+
+impl<T> Subscriber<T> {
+    fn send(&mut self, event: T) -> bool {
+        match self.sender.try_send(event) {
+            Ok(()) => {
+                self.dropped = 0;
+                true
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.dropped = self.dropped.saturating_add(1);
+                true
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     pending: BTreeMap<Ulid, Pending>,
-    subscribers: Vec<mpsc::Sender<WatcherEvent>>,
-    errors: Vec<mpsc::Sender<WatcherFailure>>,
+    subscribers: Vec<Subscriber<WatcherEvent>>,
+    errors: Vec<Subscriber<WatcherFailure>>,
     stopped: bool,
 }
 
@@ -172,10 +201,13 @@ impl Inbox {
                 let failure = WatcherFailure {
                     space_id: None,
                     error: Arc::new(error.into()),
+                    dropped_since_last: 0,
                 };
-                state
-                    .errors
-                    .retain(|sender| sender.send(failure.clone()).is_ok());
+                state.errors.retain_mut(|subscriber| {
+                    let mut event = failure.clone();
+                    event.dropped_since_last = subscriber.dropped;
+                    subscriber.send(event)
+                });
             }
         }
         let now = Instant::now();
@@ -191,10 +223,11 @@ impl Inbox {
     }
 }
 
-/// A native watch set and its joined, single projection worker.
+/// A native watch set and its single projection worker.
 ///
 /// The Space selection is a startup snapshot. Restart after changing Profile
-/// registration. Drop stops and joins too; use [`Self::stop`] to observe panics.
+/// registration. Drop requests cancellation without joining; use [`Self::stop`]
+/// to wait for completion and observe panics.
 #[derive(Debug)]
 #[must_use]
 pub struct Watcher {
@@ -202,6 +235,7 @@ pub struct Watcher {
     worker: Option<JoinHandle<()>>,
     inbox: Arc<Inbox>,
     locations: Arc<Vec<Location>>,
+    subscription_capacity: usize,
 }
 
 impl Watcher {
@@ -234,6 +268,7 @@ impl Watcher {
         let WatcherConfig {
             debounce,
             spaces: selected,
+            subscription_capacity,
         } = config;
         profile.manifest().validate_paths(&profile.paths().data)?;
         let mut spaces = BTreeMap::new();
@@ -284,20 +319,27 @@ impl Watcher {
             worker: Some(worker),
             inbox,
             locations,
+            subscription_capacity: subscription_capacity.max(1),
         })
     }
 
     /// Receive future successful flushes; subscribing never consumes another client's events.
     pub fn subscribe(&self) -> mpsc::Receiver<WatcherEvent> {
-        let (sender, receiver) = mpsc::channel();
-        self.inbox.lock().subscribers.push(sender);
+        let (sender, receiver) = mpsc::sync_channel(self.subscription_capacity);
+        self.inbox
+            .lock()
+            .subscribers
+            .push(Subscriber { sender, dropped: 0 });
         receiver
     }
 
     /// Receive future failures without stopping observation of subsequent repairs.
     pub fn subscribe_errors(&self) -> mpsc::Receiver<WatcherFailure> {
-        let (sender, receiver) = mpsc::channel();
-        self.inbox.lock().errors.push(sender);
+        let (sender, receiver) = mpsc::sync_channel(self.subscription_capacity);
+        self.inbox
+            .lock()
+            .errors
+            .push(Subscriber { sender, dropped: 0 });
         receiver
     }
 
@@ -309,7 +351,8 @@ impl Watcher {
 
     /// Cancel pending flushes, finish an in-flight sync, release watches, and join.
     ///
-    /// Do not hold the shared index mutex when calling this or dropping a watcher.
+    /// Call outside callbacks and release the shared index mutex first. Unlike Drop,
+    /// this waits for an in-flight synchronization (including its callback).
     ///
     /// # Errors
     /// Returns [`WatcherError::Panicked`] if the worker panicked.
@@ -317,10 +360,19 @@ impl Watcher {
         self.shutdown()
     }
 
-    fn shutdown(&mut self) -> Result<(), WatcherError> {
-        self.inbox.lock().stopped = true;
+    fn cancel(&mut self) {
+        let mut state = self.inbox.lock();
+        state.stopped = true;
+        state.pending.clear();
+        state.subscribers.clear();
+        state.errors.clear();
         self.inbox.ready.notify_one();
+        drop(state);
         self.native.take();
+    }
+
+    fn shutdown(&mut self) -> Result<(), WatcherError> {
+        self.cancel();
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| WatcherError::Panicked)?;
         }
@@ -333,8 +385,8 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        // Explicit stop exposes a worker panic; Drop must not double-panic.
-        let _ = self.shutdown();
+        // Joining here could wait on a lock or callback owned by the dropping thread.
+        self.cancel();
     }
 }
 
@@ -380,19 +432,26 @@ fn run(
         *generation = generation.saturating_add(1);
         // Remove the pending entry BEFORE syncing, never afterwards: callbacks
         // during projection create a new quiet window instead of being lost.
-        let result = index
-            .lock()
-            .map_err(|_| WatcherError::IndexPoisoned)
-            .and_then(|mut index| {
-                on_sync(id, *generation);
-                let space = spaces.get(&id).ok_or(crate::Error::NotFound)?;
-                if pending.rebuild {
-                    index.rebuild_space(space)
-                } else {
-                    index.sync_space(space)
-                }
-                .map_err(WatcherError::from)
-            });
+        let acquired = loop {
+            if inbox.lock().stopped {
+                return;
+            }
+            match index.try_lock() {
+                Ok(guard) => break Ok(guard),
+                Err(TryLockError::Poisoned(_)) => break Err(WatcherError::IndexPoisoned),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let result = acquired.and_then(|mut index| {
+            on_sync(id, *generation);
+            let space = spaces.get(&id).ok_or(crate::Error::NotFound)?;
+            if pending.rebuild {
+                index.rebuild_space(space)
+            } else {
+                index.sync_space(space)
+            }
+            .map_err(WatcherError::from)
+        });
         let mut state = inbox.lock();
         match result {
             Ok(report) => {
@@ -400,19 +459,25 @@ fn run(
                     space_id: id,
                     report,
                     generation: *generation,
+                    dropped_since_last: 0,
                 };
-                state
-                    .subscribers
-                    .retain(|sender| sender.send(event.clone()).is_ok());
+                state.subscribers.retain_mut(|subscriber| {
+                    let mut event = event.clone();
+                    event.dropped_since_last = subscriber.dropped;
+                    subscriber.send(event)
+                });
             }
             Err(error) => {
                 let failure = WatcherFailure {
                     space_id: Some(id),
                     error: Arc::new(error),
+                    dropped_since_last: 0,
                 };
-                state
-                    .errors
-                    .retain(|sender| sender.send(failure.clone()).is_ok());
+                state.errors.retain_mut(|subscriber| {
+                    let mut event = failure.clone();
+                    event.dropped_since_last = subscriber.dropped;
+                    subscriber.send(event)
+                });
             }
         }
     }
