@@ -34,6 +34,9 @@ pub struct SpaceSummary {
     pub name: String,
     /// Profile-scoped directory slug.
     pub slug: String,
+    /// The Space or one of its Lists has a future format; it can be opened
+    /// and read, but not written.
+    pub read_only: bool,
 }
 
 /// Create a human-owned Space, publishing its root Commit before its Profile reference.
@@ -148,14 +151,7 @@ pub fn open(
     profile.manifest().validate_paths(&profile.paths().data)?;
     for reference in &profile.manifest().spaces {
         let space = Space::open(&profile.paths().data.join(&reference.path))?;
-        let matches_future_id = match space.state() {
-            FormatState::ReadOnly { raw, .. } => raw
-                .get("id")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|value| value == id.to_string()),
-            FormatState::Supported(_) => false,
-        };
-        if space.id() == Some(id) || matches_future_id {
+        if identity(space.state()) == Some(id) {
             return Ok(space);
         }
     }
@@ -167,10 +163,13 @@ pub fn open(
 /// A human Actor sees every Space. An Agent sees only Spaces named by a Grant
 /// bound to that Agent; Grants bound to other Actors are ignored.
 ///
+/// Discovery is a read, so future-format Spaces are listed with
+/// [`SpaceSummary::read_only`] set. A Space whose identity cannot be read (a
+/// missing or invalid repository or manifest, or an id that is not a
+/// canonical ULID) is skipped, so one damaged Space never hides the others.
+///
 /// # Errors
-/// Returns [`Error::Validation`] for invalid Profile paths, [`Error::Format`]
-/// for a future-format Space, [`Error::NotFound`] if a Space has no readable
-/// id, and repository or filesystem errors for unreadable Spaces.
+/// Returns [`Error::Validation`] or filesystem errors for invalid Profile paths.
 pub fn list(
     profile: &crate::profile::Profile,
     actor: &crate::Actor,
@@ -186,18 +185,33 @@ pub fn list(
     };
     let mut summaries = vec![];
     for reference in &profile.manifest().spaces {
-        let space = Space::open(&profile.paths().data.join(&reference.path))?;
-        space.state().ensure_writable()?;
-        let id = space.id().ok_or(Error::NotFound)?;
+        let Ok(space) = Space::open(&profile.paths().data.join(&reference.path)) else {
+            continue;
+        };
+        let Some(id) = identity(space.state()) else {
+            continue;
+        };
         if granted(id) {
             summaries.push(SpaceSummary {
                 id,
                 name: reference.name.clone(),
                 slug: reference.slug.clone(),
+                read_only: space.is_read_only(),
             });
         }
     }
     Ok(summaries)
+}
+
+/// The Space ULID from a supported manifest or the raw `id` of a future one.
+fn identity(state: &FormatState<SpaceManifest>) -> Option<ulid::Ulid> {
+    match state {
+        FormatState::Supported(manifest) => Some(manifest.id),
+        FormatState::ReadOnly { raw, .. } => raw
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .and_then(|id| crate::domain::parse_canonical_ulid(id).ok()),
+    }
 }
 
 /// An opened SHA-256 Space repository with immutable format state.

@@ -1001,3 +1001,48 @@ fn field_secrecy_flips_require_no_existing_values() -> TestResult {
     flip(false)?;
     fixture.assert_clean()
 }
+
+#[test]
+fn discovery_lists_read_only_spaces() -> TestResult {
+    use mrlstr_core::GrantLevel;
+    let dir = tempfile::tempdir()?;
+    let mut profile = profile::create(dir.path(), author())?;
+    let human = Actor::human(profile.manifest());
+    let mut ids = vec![];
+    for name in ["A", "B", "C", "D"] {
+        ids.push(
+            space::create(&mut profile, space_input(name), &human)?
+                .value
+                .id()
+                .ok_or("id")?,
+        );
+    }
+    let manifest = dir.path().join("b").join("_space.toml");
+    let future = std::fs::read_to_string(&manifest)?.replace("format = 1", "format = 2");
+    std::fs::write(&manifest, future)?;
+    let later = dir.path().join("c").join("lists").join("later");
+    std::fs::create_dir_all(&later)?;
+    std::fs::write(later.join("_list.toml"), "format = 2\n")?;
+    std::fs::write(dir.path().join("d").join("_space.toml"), "not toml = [")?;
+
+    let listed: Vec<_> = space::list(&profile, &human, &[])?
+        .into_iter()
+        .map(|summary| (summary.id, summary.slug, summary.read_only))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (ids[0], "a".to_owned(), false),
+            (ids[1], "b".to_owned(), true),
+            (ids[2], "c".to_owned(), true),
+        ],
+        "a Space without a readable id is skipped"
+    );
+    let granted = Grant::default_rules(ids[1], agent().identity(), GrantLevel::Read);
+    let listed: Vec<_> = space::list(&profile, &agent(), &[granted])?
+        .into_iter()
+        .map(|summary| (summary.id, summary.read_only))
+        .collect();
+    assert_eq!(listed, [(ids[1], true)]);
+    Ok(())
+}
