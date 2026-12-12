@@ -541,17 +541,29 @@ test seam; keep serializer/schema tests at their necessary format seam.
 | `windows_paths_crlf_longpaths` | Full suite on Windows, paths beyond 260 characters, external CRLF ingestion, core LF output, autocrlf off and longpaths on. |
 | `core_end_to_end_readable_history` | Harness described below is the acceptance seam. |
 
-Performance tests run on Linux/macOS CI with a 3x multiplier (< 9 s and
-< 60 ms); Windows runs the same scenarios without time assertions.
-The real performance gate is local `cargo test --release` against < 3 s and
-< 20 ms, with measurements recorded in the implementation review.
+Performance tests are ignored by the normal correctness suite and reject
+explicit debug execution. Run
+`cargo test --release -p mrlstr-core --test perf -- --ignored --nocapture --test-threads=1`
+locally against the raw < 3 s and < 20 ms limits on Linux/macOS.
+CI runs the same tests serially with
+`cargo nextest run --release -p mrlstr-core --test perf --run-ignored all --no-capture`,
+applying a 3x multiplier (< 9 s and < 60 ms) on Linux/macOS. Windows runs
+the same scenarios without time assertions. Both include the incremental
+index update; the single-edit scenario uses 100 Items and reports the minimum
+of five complete samples after one warm-up. Record raw `PERF` measurements
+in the implementation review, not just pass/fail. The Windows baseline is
+16.6 s / 0.050 s; Linux/macOS CI measurements belong in the PR and must not
+be represented as local raw-budget results.
 
 Existing CI runs fmt, clippy with warnings denied, nextest for the entire
 workspace, cargo deny, license warnings, frozen pnpm install, recursive frontend
 build, desktop cargo check, pnpm audit, secret scanning, and the private-content
-guard on the configured Linux/macOS/Windows matrix. The implementation ticket
-adds the performance policy and Windows path coverage; this spec does not
-claim those tests are present today.
+guard on the configured Linux/macOS/Windows matrix. The matrix also runs the
+release performance step above. `windows_paths_crlf_longpaths` asserts local
+autocrlf/longpaths settings, long paths, external CRLF ingestion, and canonical
+LF output. `core_end_to_end_readable_history` checks every intermediate file
+and index state against HEAD and a fresh rebuild, then invokes system Git to
+verify terminal-readable history with human and Agent attribution.
 
 **Done when:** the end-to-end harness creates a Space and List, adds Items,
 mutates them, reverts a Batch, restores the List to an earlier Commit, and checks
