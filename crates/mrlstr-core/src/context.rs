@@ -166,13 +166,15 @@ pub fn set(
 /// Set memory using one injected instant for metadata and Commit signatures.
 ///
 /// TTL must be positive and at most 90 days. Values may occupy at most 64 KiB
-/// of canonical UTF-8; all Context Entry files together may occupy 2 MiB.
+/// of canonical UTF-8; all Context Entry files together may occupy 2 MiB. The
+/// Space write lock is held from the cap check through publication.
 ///
 /// # Errors
 /// Returns [`Error::Permission`] for an unbound Grant or denied path,
 /// [`Error::Validation`] for invalid keys, TTL, size, documents, symlink paths,
-/// or identical bytes. Also returns filesystem errors and any
-/// [`Writer::commit`] error, including [`Error::Published`] after publication.
+/// or identical bytes. Also returns filesystem errors from the Space write
+/// lock and any [`Writer::commit`] error, including [`Error::HeadMoved`] and
+/// [`Error::Published`].
 pub fn set_with_clock(
     space: &Space,
     key: &str,
@@ -183,6 +185,8 @@ pub fn set_with_clock(
     clock: Clock,
 ) -> Result<WriteResult<ContextEntry>, Error> {
     crud::authorize(space, actor, grant)?;
+    // The Space cap reads other entries, which the Writer does not recheck.
+    let _lock = space.lock_writes()?;
     let key = ContextKey::parse(key)?;
     let path = key.path();
     grant.check(&[PathChange {
@@ -253,6 +257,7 @@ pub fn delete(
     grant: &Grant,
 ) -> Result<WriteResult<()>, Error> {
     crud::authorize(space, actor, grant)?;
+    let _lock = space.lock_writes()?;
     let mut seen = HashSet::new();
     let mut changes = vec![];
     for key in keys {

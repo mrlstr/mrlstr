@@ -514,3 +514,83 @@ fn context_rejects_symlink_escapes_for_reads_and_writes() -> TestResult {
     assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     Ok(())
 }
+
+fn context_bytes_at_head(fixture: &Fixture) -> TestResult<u64> {
+    let repo = fixture.repo()?;
+    let tree = repo.head()?.peel_to_tree()?;
+    let Ok(entry) = tree.get_path(std::path::Path::new("context")) else {
+        return Ok(0);
+    };
+    let context = repo.find_tree(entry.id())?;
+    let mut total = 0;
+    for entry in &context {
+        if entry
+            .name()
+            .is_ok_and(|name| name.strip_suffix(".md").is_some())
+        {
+            total += u64::try_from(repo.find_blob(entry.id())?.content().len())?;
+        }
+    }
+    Ok(total)
+}
+
+#[test]
+fn concurrent_sets_respect_space_cap() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let entry_value = format!("{}\n", "x".repeat(65_535));
+    for index in 0..30 {
+        set(
+            &fixture,
+            &format!("entry-{index}"),
+            &entry_value,
+            None,
+            common::FIXED,
+        )?;
+    }
+    let overhead = fs::metadata(fixture.root().join("context/entry-0.md"))?.len() - 65_536;
+    // Leave 70 KiB: one 60 KiB entry fits, two do not.
+    let remaining = 2 * 1024 * 1024 - 70 * 1024 - context_bytes_at_head(&fixture)? - overhead;
+    let fill = format!("{}\n", "y".repeat(usize::try_from(remaining)? - 1));
+    set(&fixture, "fill", &fill, None, common::FIXED)?;
+    assert_eq!(
+        context_bytes_at_head(&fixture)?,
+        2 * 1024 * 1024 - 70 * 1024
+    );
+    let before = fixture.commit_count()?;
+    let value = format!("{}\n", "z".repeat(60 * 1024 - 1));
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|index| {
+                let space = &fixture.space;
+                let value = &value;
+                scope.spawn(move || {
+                    context::set(
+                        space,
+                        &format!("racer-{index}"),
+                        value,
+                        None,
+                        &agent(),
+                        &agent_grant(GrantLevel::Read),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("set does not panic"))
+            .collect()
+    });
+    let successes = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(successes, 1, "{results:?}");
+    for result in &results {
+        if let Err(error) = result {
+            assert!(
+                matches!(error, Error::Validation(message) if message.contains("2 MiB")),
+                "{error:?}"
+            );
+        }
+    }
+    assert!(context_bytes_at_head(&fixture)? <= 2 * 1024 * 1024);
+    assert_eq!(fixture.commit_count()?, before + 1);
+    fixture.assert_clean()
+}
