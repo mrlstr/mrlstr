@@ -309,6 +309,56 @@ fn failed_parse_keeps_previous_index() -> TestResult {
 }
 
 #[test]
+fn incremental_sync_of_one_added_item_touches_one_row() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let (dir, mut index) = index()?;
+    let list_id: Ulid = common::LIST_TOML
+        .split('"')
+        .nth(1)
+        .ok_or("missing list id")?
+        .parse()?;
+    let inputs = (0..2_000)
+        .map(|n| ItemInput {
+            title: format!("Item {n}"),
+            ..ItemInput::default()
+        })
+        .collect();
+    item::add(&fixture.space, list_id, inputs, &human(), &human_grant())?;
+    index.sync_space(&fixture.space)?;
+    let observer = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    observer.execute_batch(
+        "CREATE TABLE touched(op TEXT, id TEXT);
+         CREATE TRIGGER touched_insert AFTER INSERT ON items BEGIN INSERT INTO touched VALUES ('insert', NEW.id); END;
+         CREATE TRIGGER touched_update AFTER UPDATE ON items BEGIN INSERT INTO touched VALUES ('update', OLD.id); END;
+         CREATE TRIGGER touched_delete AFTER DELETE ON items BEGIN INSERT INTO touched VALUES ('delete', OLD.id); END;",
+    )?;
+    let added = item::add(
+        &fixture.space,
+        list_id,
+        vec![ItemInput {
+            title: "Newest".into(),
+            ..ItemInput::default()
+        }],
+        &human(),
+        &human_grant(),
+    )?;
+    let new_id = added.value[0].id.to_string();
+    let report = index.after_write(&fixture.space, &added)?;
+    assert!(matches!(report.mode, SyncMode::Incremental { ref paths } if paths.len() == 1));
+    let touched = observer
+        .prepare("SELECT op, id FROM touched")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(touched, vec![("insert".to_owned(), new_id)]);
+    assert_eq!(
+        index.items_in_list(common::space_id(), list_id)?.len(),
+        2_002
+    );
+    Ok(())
+}
+#[test]
 fn incremental_sync_touches_only_changed_paths() -> TestResult {
     let fixture = Fixture::with_list()?;
     let (dir, mut index) = index()?;
@@ -632,8 +682,12 @@ fn index_format_mismatch_rebuilds() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
+/// A Profile whose private state is under the real home, as `Profile::open` requires.
+fn profile_fixture() -> TestResult<(
+    tempfile::TempDir,
+    tempfile::TempDir,
+    mrlstr_core::profile::Profile,
+)> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .ok_or("missing home")?;
@@ -646,13 +700,113 @@ fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
     let data = data_root
         .path()
         .join(state.path().file_name().ok_or("missing state name")?);
-    let mut profile = mrlstr_core::profile::create(
+    let profile = mrlstr_core::profile::create(
         &data,
         mrlstr_core::Author {
             name: "Alex".into(),
             email: "alex@laptop".into(),
         },
     )?;
+    assert_eq!(profile.paths().state, state.path());
+    Ok((state, data_root, profile))
+}
+
+fn create_space(
+    profile: &mut mrlstr_core::profile::Profile,
+    name: &str,
+) -> TestResult<mrlstr_core::Space> {
+    let actor = mrlstr_core::Actor::human(profile.manifest());
+    let created = mrlstr_core::space::create(
+        profile,
+        mrlstr_core::SpaceInput {
+            name: name.into(),
+            icon: "home".into(),
+            color: "blue".into(),
+            confirm_deletes: true,
+        },
+        &actor,
+    )?;
+    let space = created.value;
+    let grant =
+        mrlstr_core::Grant::implicit_human(space.id().ok_or("missing id")?, actor.identity())?;
+    list::create(
+        &space,
+        ListInput {
+            name: "Reading".into(),
+            kind: Kind::Checklist,
+            fields: vec![],
+            commit_template: None,
+        },
+        &actor,
+        &grant,
+    )?;
+    Ok(space)
+}
+
+#[test]
+fn removed_spaces_are_reconciled_on_open() -> TestResult {
+    let (state, _data, mut profile) = profile_fixture()?;
+    let home = create_space(&mut profile, "Home")?;
+    let work = create_space(&mut profile, "Work")?;
+    let home_id = home.id().ok_or("missing id")?.to_string();
+    drop(Index::open(&profile)?);
+    profile.update(|manifest| {
+        manifest.spaces.retain(|space| space.slug != "home");
+        Ok(())
+    })?;
+    std::fs::remove_dir_all(home.root())?;
+    drop(home);
+    let index = Index::open(&profile)?;
+    let snapshot = index.logical_rows()?;
+    for (table, rows) in &snapshot.tables {
+        for row in rows {
+            for column in ["id", "space_id"] {
+                assert_ne!(
+                    row.get(column).and_then(|value| value.as_str()),
+                    Some(home_id.as_str()),
+                    "{table}"
+                );
+            }
+        }
+    }
+    let path = state.path().join("index.sqlite");
+    drop(index);
+    for suffix in ["", "-wal", "-shm"] {
+        let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if file.exists() {
+            std::fs::remove_file(file)?;
+        }
+    }
+    assert_eq!(snapshot, Index::open(&profile)?.logical_rows()?);
+    drop(Index::open(&profile)?);
+    profile.update(|manifest| {
+        manifest.spaces.retain(|space| space.slug != "work");
+        Ok(())
+    })?;
+    // Removing a Space keeps an open handle's rows until reconciled; a reused
+    // slug used to collide with them.
+    let mut index = Index::open_path(&path)?;
+    index.sync_space(&work)?;
+    std::fs::remove_dir_all(work.root())?;
+    let reused = create_space(&mut profile, "Work")?;
+    assert_eq!(
+        reused.root().file_name(),
+        Some(std::ffi::OsStr::new("work"))
+    );
+    index.reconcile(&profile)?;
+    let slugs: Vec<_> = index
+        .spaces()?
+        .into_iter()
+        .map(|row| row["slug"].clone())
+        .collect();
+    assert_eq!(slugs, vec![serde_json::json!("work")]);
+    assert_eq!(index.sync_space(&reused)?.mode, SyncMode::NoOp);
+    Ok(())
+}
+
+#[test]
+fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
+    let (state, _data, mut profile) = profile_fixture()?;
     let actor = mrlstr_core::Actor::human(profile.manifest());
     let created = mrlstr_core::space::create(
         &mut profile,
@@ -664,7 +818,6 @@ fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
         },
         &actor,
     )?;
-    assert_eq!(profile.paths().state, state.path());
     let mut index = Index::open(&profile)?;
     let space = created.value;
     assert_eq!(index.sync_space(&space)?.mode, SyncMode::NoOp);

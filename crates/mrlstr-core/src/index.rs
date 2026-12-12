@@ -106,29 +106,54 @@ impl Index {
     /// Open private Profile state and reconcile every registered Space.
     ///
     /// Missing databases, schema mismatches, and stale per-Space metadata are
-    /// rebuilt before this returns. Dirty state is observable through
+    /// rebuilt before this returns, and rows of Spaces no longer registered in
+    /// the Profile are removed. Dirty state is observable through
     /// [`Self::sync_space`], which rechecks files even when HEAD is unchanged.
     pub fn open(profile: &Profile) -> Result<Self, Error> {
         std::fs::create_dir_all(&profile.paths().state)?;
         let mut index = Self::open_path(&profile.paths().state.join("index.sqlite"))?;
+        index.reconcile(profile)?;
+        Ok(index)
+    }
+
+    /// Match the index to the Profile's registered Spaces.
+    ///
+    /// Rows of Spaces absent from the Profile manifest are deleted in one
+    /// transaction before any Space is synchronized, so a removed Space's slug
+    /// can be reused. Each registered Space whose metadata, location, or
+    /// worktree does not match is then rebuilt.
+    pub fn reconcile(&mut self, profile: &Profile) -> Result<(), Error> {
         profile.manifest().validate_paths(&profile.paths().data)?;
+        let mut registered = Vec::with_capacity(profile.manifest().spaces.len());
         for reference in &profile.manifest().spaces {
             let space = Space::open(&profile.paths().data.join(&reference.path))?;
-            let location = (
-                reference.slug.clone(),
-                reference
-                    .path
-                    .to_str()
-                    .ok_or_else(|| Error::Validation("non-UTF-8 Space path".into()))?
-                    .into(),
-            );
-            index
-                .locations
+            let path = reference
+                .path
+                .to_str()
+                .ok_or_else(|| Error::Validation("non-UTF-8 Space path".into()))?;
+            let location = (reference.slug.clone(), path.to_owned());
+            registered.push((space_id(&space)?, space, location));
+        }
+        let ids: BTreeSet<String> = registered.iter().map(|(id, ..)| id.to_string()).collect();
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let indexed = tx
+            .prepare("SELECT id FROM spaces")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in indexed.into_iter().filter(|id| !ids.contains(id)) {
+            // Lists, Items, fields, Context Entries, and meta cascade.
+            tx.execute("DELETE FROM spaces WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        self.locations.clear();
+        for (id, space, location) in registered {
+            self.locations
                 .insert(space.root().to_path_buf(), location.clone());
             let repo = Repository::open(space.root())?;
-            let id = space_id(&space)?;
-            let saved = index.saved_head(id)?;
-            let old_location = index
+            let saved = self.saved_head(id)?;
+            let old_location = self
                 .connection
                 .query_row(
                     "SELECT slug,path FROM spaces WHERE id=?1",
@@ -140,10 +165,10 @@ impl Index {
                 || external_state(&repo)?.0
                 || old_location.as_ref() != Some(&location)
             {
-                index.rebuild_space(&space)?;
+                self.rebuild_space(&space)?;
             }
         }
-        Ok(index)
+        Ok(())
     }
 
     /// Open a database at an explicit location without discovering Spaces.
@@ -372,28 +397,42 @@ impl Index {
     }
 
     /// A deterministic dump of every logical column, including per-Space metadata.
+    ///
+    /// All tables are read from one snapshot, so a concurrent synchronization
+    /// through another handle is seen entirely or not at all.
     pub fn logical_rows(&self) -> Result<LogicalSnapshot, Error> {
-        let mut tables = BTreeMap::new();
-        for table in TABLES {
-            let statement = self.connection.prepare(&format!("SELECT * FROM {table}"))?;
-            let order = (1..=statement.column_count())
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            drop(statement);
-            tables.insert(
-                table.into(),
-                logical_query(
-                    &self.connection,
-                    &format!("SELECT * FROM {table} ORDER BY {order}"),
-                    [],
-                )?,
-            );
-        }
-        Ok(LogicalSnapshot { tables })
+        self.read(|connection| {
+            let mut tables = BTreeMap::new();
+            for table in TABLES {
+                let statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
+                let order = (1..=statement.column_count())
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                drop(statement);
+                tables.insert(
+                    table.into(),
+                    logical_query(
+                        connection,
+                        &format!("SELECT * FROM {table} ORDER BY {order}"),
+                        [],
+                    )?,
+                );
+            }
+            Ok(LogicalSnapshot { tables })
+        })
+    }
+
+    /// Run several reads inside one deferred transaction, then roll it back.
+    ///
+    /// Single-statement reads already see one snapshot and do not need this.
+    fn read<T>(&self, reads: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let result = reads(&transaction);
+        transaction.rollback()?;
+        result
     }
 }
-
 fn logical_query(
     connection: &Connection,
     sql: &str,
@@ -677,6 +716,30 @@ fn with_file<T>(
         .map_err(|error| parse_error(path, error))
 }
 
+const DELETE_LIST: &str = "DELETE FROM lists WHERE space_id=?1 AND path=?2";
+const DELETE_ITEM: &str = "DELETE FROM items WHERE space_id=?1 AND id=?2 AND path=?3";
+const DELETE_CONTEXT: &str = "DELETE FROM context_entries WHERE space_id=?1 AND key=?2 AND path=?3";
+
+/// The identity a managed path's rows are keyed by.
+enum ManagedPath<'a> {
+    Space,
+    List,
+    Item(Ulid),
+    Context(&'a str),
+}
+
+impl<'a> ManagedPath<'a> {
+    fn classify(path: &'a str) -> Option<Self> {
+        match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["_space.toml"] => Some(Self::Space),
+            ["lists", _, "_list.toml"] => Some(Self::List),
+            ["lists", _, "items", file] => crud::item_filename_id(file).ok().map(Self::Item),
+            ["context", file] => file.strip_suffix(".md").map(Self::Context),
+            _ => None,
+        }
+    }
+}
+
 fn project(
     tx: &Transaction<'_>,
     repo: &Repository,
@@ -702,17 +765,21 @@ fn project(
         .filter_map(|path| path.strip_suffix("/_list.toml").map(str::to_owned))
         .collect();
     // Remove every old location first: a move can reuse an Item or List ULID.
-    for prefix in &schemas {
-        tx.execute(
-            "DELETE FROM lists WHERE space_id=?1 AND path=?2",
-            params![id, format!("{prefix}/_list.toml")],
-        )?;
-    }
+    // Each delete is keyed by an indexed identity; the fixed schema has no
+    // index on `path` alone, so deleting by path would scan the Space.
     for path in &changed {
-        tx.prepare_cached("DELETE FROM items WHERE space_id=?1 AND path=?2")?
-            .execute(params![id, path])?;
-        tx.prepare_cached("DELETE FROM context_entries WHERE space_id=?1 AND path=?2")?
-            .execute(params![id, path])?;
+        match ManagedPath::classify(path) {
+            Some(ManagedPath::List) => tx.prepare_cached(DELETE_LIST)?.execute(params![id, path]),
+            Some(ManagedPath::Item(item)) => {
+                tx.prepare_cached(DELETE_ITEM)?
+                    .execute(params![id, item.to_string(), path])
+            }
+            Some(ManagedPath::Context(key)) => tx
+                .prepare_cached(DELETE_CONTEXT)?
+                .execute(params![id, key, path]),
+            // `_space.toml` is upserted; an invalid path never had rows.
+            Some(ManagedPath::Space) | None => Ok(0),
+        }?;
     }
     for prefix in &schemas {
         let path = format!("{prefix}/_list.toml");
@@ -929,4 +996,70 @@ fn project_context(
             .execute(params![space, key, entry.author, entry.updated, entry.expires, entry.body, path, oid])?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn plan(connection: &Connection, sql: &str, values: &[&str]) -> rusqlite::Result<Vec<String>> {
+        connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(3))?
+            .collect()
+    }
+
+    #[test]
+    fn incremental_deletes_use_identity_keys() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let index = Index::open_path(&dir.path().join("index.sqlite"))?;
+        for (sql, values, key) in [
+            (DELETE_ITEM, &["s", "i", "p"][..], "(space_id=? AND id=?)"),
+            (
+                DELETE_CONTEXT,
+                &["s", "k", "p"][..],
+                "(space_id=? AND key=?)",
+            ),
+            (DELETE_LIST, &["s", "p"][..], "(space_id=? AND path=?)"),
+        ] {
+            let details = plan(&index.connection, sql, values)?;
+            assert!(
+                details.iter().any(|detail| detail.contains(key)),
+                "{sql}: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|detail| detail.starts_with("SCAN")),
+                "{sql}: {details:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_share_one_snapshot() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        let index = Index::open_path(&path)?;
+        let other = Connection::open(&path)?;
+        let count = |connection: &Connection| {
+            connection.query_row("SELECT count(*) FROM spaces", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        let (before, after) = index.read(|connection| {
+            assert!(!connection.is_autocommit());
+            let before = count(connection)?;
+            other.execute(
+                "INSERT INTO spaces(id,name,slug,path,icon,color,confirm_deletes)
+                 VALUES ('s','n','s','s','i','c',0)",
+                [],
+            )?;
+            Ok((before, count(connection)?))
+        })?;
+        assert_eq!((before, after), (0, 0));
+        assert_eq!(index.spaces()?.len(), 1);
+        Ok(())
+    }
 }
