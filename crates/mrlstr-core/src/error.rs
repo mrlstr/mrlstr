@@ -2,12 +2,23 @@
 
 use ulid::Ulid;
 
+use crate::RuleLevel;
+
 /// A recoverable domain or storage failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The Actor cannot perform this operation.
-    #[error("permission denied")]
-    Permission,
+    /// The Actor's Grant does not give Write on a changed path.
+    ///
+    /// `path` is the first denied repository-relative path (empty when the
+    /// Grant covers another Space) and `level` is the level the Grant gives it,
+    /// so a later Proposal flow can tell Propose from None.
+    #[error("permission denied: {path:?} has {level} access")]
+    Permission {
+        /// Denied repository-relative path.
+        path: String,
+        /// Level the Grant gives this path.
+        level: RuleLevel,
+    },
     /// Conflicting Item identities; empty for a non-Item conflict.
     #[error("conflicting items: {items:?}")]
     Conflict {

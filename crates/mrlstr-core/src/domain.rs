@@ -53,19 +53,8 @@ pub struct Item {
     pub body: String,
 }
 
-/// An agent's permitted level of access to one space.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grant {
-    /// Paired agent identifier, not a bearer token.
-    pub agent_id: Ulid,
-    /// Space covered by this grant.
-    pub space: String,
-    /// Maximum permitted access level.
-    pub level: GrantLevel,
-}
-
-/// Access levels; enforcement is deliberately not implemented in M0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A Grant's level; `permission` turns it into pathspec rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GrantLevel {
     /// Read only the granted space.
     Read,

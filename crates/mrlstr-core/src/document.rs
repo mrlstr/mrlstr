@@ -228,14 +228,9 @@ impl ContextEntryDocument {
     pub fn validate(&self) -> Result<(), Error> {
         // Slugs and Context keys have exactly the same grammar/device exclusion.
         slug::validate(&self.key)?;
-        let (actor, id) = self
-            .author
-            .split_once(':')
-            .ok_or_else(|| invalid("author must be an Actor identity"))?;
-        if !matches!(actor, "human" | "agent") {
-            return Err(invalid("author must be a human or agent Actor identity"));
-        }
-        parse_ulid(id)?;
+        self.author
+            .parse::<crate::ActorId>()
+            .map_err(|_| invalid("author must be a human or agent Actor identity"))?;
         let updated = timestamp(&self.updated)?;
         if let Some(expires) = &self.expires {
             let expires = timestamp(expires)?;
