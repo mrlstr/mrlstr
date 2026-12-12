@@ -36,4 +36,6 @@ pub use manifest::{
 };
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
+pub use profile::Profile;
+pub use space::{SpaceInput, SpaceSummary};
 pub use subject::{SubjectContext, render_subject};

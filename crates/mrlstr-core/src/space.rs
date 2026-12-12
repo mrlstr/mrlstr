@@ -12,6 +12,129 @@ use git2::{ObjectFormat, Repository};
 
 use crate::{Error, FORMAT, FormatState, ListManifest, SpaceManifest};
 
+/// Settings for a new Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceInput {
+    /// Human-readable name.
+    pub name: String,
+    /// Decorative icon.
+    pub icon: String,
+    /// Decorative color.
+    pub color: String,
+    /// Require confirmation for Agent deletions.
+    pub confirm_deletes: bool,
+}
+
+/// Profile discovery information for a Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSummary {
+    /// Stable identity.
+    pub id: ulid::Ulid,
+    /// Display name.
+    pub name: String,
+    /// Profile-scoped directory slug.
+    pub slug: String,
+}
+
+/// Create a human-owned Space, publishing its root Commit before its Profile reference.
+///
+/// Failure can leave an orphan directory, but never a dangling Profile reference.
+pub fn create(
+    profile: &mut crate::profile::Profile,
+    input: SpaceInput,
+    actor: &crate::Actor,
+) -> Result<crate::WriteResult<Space>, Error> {
+    let id = ulid::Ulid::generate();
+    let grant = crate::Grant::implicit_human(id, actor.identity())?;
+    let mut next = profile.manifest().clone();
+    let used: Vec<_> = next
+        .spaces
+        .iter()
+        .map(|space| space.slug.as_str())
+        .collect();
+    let slug = crate::slug::derive(&input.name, crate::slug::SlugKind::Space, &used);
+    let root = profile.paths().data.join(&slug);
+    let manifest = SpaceManifest {
+        format: FORMAT,
+        id,
+        name: input.name,
+        icon: input.icon,
+        color: input.color,
+        confirm_deletes: input.confirm_deletes,
+    };
+    let bytes = manifest.to_toml()?.into_bytes();
+    // Reserve the directory, including orphan paths not listed by the Profile.
+    fs::create_dir(&root)?;
+    crate::repository::init(&root)?;
+    fs::write(root.join("_space.toml"), &bytes)?;
+    let space = Space::open(&root)?;
+    let request = crate::CommitRequest::new(
+        crate::Op::InitSpace,
+        crate::SubjectContext::new(crate::Op::InitSpace, 1, &manifest.name).default_subject()?,
+        vec![crate::FileChange::Write {
+            path: "_space.toml".into(),
+            bytes,
+        }],
+    );
+    let result = crate::Writer::new(&space).commit(actor, &grant, &request)?;
+    next.spaces.push(crate::SpaceReference {
+        name: manifest.name,
+        slug: slug.clone(),
+        path: slug.into(),
+    });
+    profile.save(next).map_err(|source| Error::Published {
+        oid: result.commits[0].clone(),
+        batch: result.batch,
+        source: Box::new(source),
+    })?;
+    Ok(crate::WriteResult {
+        value: space,
+        batch: result.batch,
+        commits: result.commits,
+    })
+}
+
+/// Find a Space by manifest ULID rather than its mutable slug.
+pub fn open(
+    profile: &crate::profile::Profile,
+    id: ulid::Ulid,
+    _actor: &crate::Actor,
+) -> Result<Space, Error> {
+    profile.manifest().validate_paths(&profile.paths().data)?;
+    for reference in &profile.manifest().spaces {
+        let space = Space::open(&profile.paths().data.join(&reference.path))?;
+        if space.id() == Some(id) {
+            return Ok(space);
+        }
+    }
+    Err(Error::NotFound)
+}
+
+/// Discover Profile Spaces; content reads still require an Actor-bound Grant.
+pub fn list(
+    profile: &crate::profile::Profile,
+    _actor: &crate::Actor,
+) -> Result<Vec<SpaceSummary>, Error> {
+    profile.manifest().validate_paths(&profile.paths().data)?;
+    profile
+        .manifest()
+        .spaces
+        .iter()
+        .map(|reference| {
+            let space = Space::open(&profile.paths().data.join(&reference.path))?;
+            let id = space.id().ok_or(Error::Format {
+                found: FORMAT + 1,
+                supported: FORMAT,
+            })?;
+            Ok(SpaceSummary {
+                id,
+                name: reference.name.clone(),
+                slug: reference.slug.clone(),
+            })
+        })
+        .collect()
+}
+
 /// An opened SHA-256 Space repository with immutable format state.
 #[derive(Debug)]
 pub struct Space {
