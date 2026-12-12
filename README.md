@@ -45,6 +45,9 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
   call `Index::after_write` or `sync_space` after each published Commit. Indexed
   reads are trusted storage APIs, not Agent-facing authorization shortcuts.
 - `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
+- `mrlstr-core::watcher`: native debounced Space/HEAD observation, external-change
+  reports, and joined shutdown; never commits. Call `Index::after_write` under
+  the shared index mutex to suppress redundant core-write projections.
 
 ## Build
 
