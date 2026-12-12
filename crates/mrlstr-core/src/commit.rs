@@ -12,7 +12,9 @@
 //!   against the cached one.
 //! - (a2) Input preflight: a Grant for another Space or another Actor returns
 //!   [`Error::Permission`] with an empty path; an invalid subject or Actor
-//!   signature returns [`Error::Validation`]; a detached HEAD is rejected.
+//!   signature returns [`Error::Validation`]; a detached HEAD is rejected;
+//!   a HEAD other than the one set by [`Writer::with_expected_head`] returns
+//!   [`Error::HeadMoved`].
 //!   Each [`FileChange`] may carry at most 1 MiB ([`MAX_CHANGE_BYTES`]) and a
 //!   request at most 16 MiB ([`MAX_REQUEST_BYTES`]), so a denied or faulty
 //!   caller cannot fill the object database.
@@ -89,10 +91,10 @@ use crate::{
     subject,
 };
 
-const TRAILER_ACTOR: &str = "MrLstr-Actor";
-const TRAILER_BATCH: &str = "MrLstr-Batch";
-const TRAILER_OP: &str = "MrLstr-Op";
-const FILE_MODE: u32 = 0o100_644;
+pub(crate) const TRAILER_ACTOR: &str = "MrLstr-Actor";
+pub(crate) const TRAILER_BATCH: &str = "MrLstr-Batch";
+pub(crate) const TRAILER_OP: &str = "MrLstr-Op";
+pub(crate) const FILE_MODE: u32 = 0o100_644;
 const SPACE_MANIFEST: &str = "_space.toml";
 
 /// Largest byte count one [`FileChange`] may carry: 1 MiB.
@@ -466,6 +468,7 @@ pub struct Writer<'a> {
     space: &'a Space,
     clock: Clock,
     before_publish: Option<&'a dyn Fn()>,
+    expected_head: Option<Oid>,
 }
 
 impl fmt::Debug for Writer<'_> {
@@ -475,6 +478,7 @@ impl fmt::Debug for Writer<'_> {
             .field("space", &self.space)
             .field("clock", &self.clock)
             .field("before_publish", &self.before_publish.is_some())
+            .field("expected_head", &self.expected_head)
             .finish()
     }
 }
@@ -493,7 +497,17 @@ impl<'a> Writer<'a> {
             space,
             clock: Clock::System,
             before_publish: None,
+            expected_head: None,
         }
+    }
+
+    /// Require HEAD's branch to point at `head` when the request is prepared,
+    /// else [`Error::HeadMoved`], for callers that derived the changes from
+    /// that Commit rather than from whatever HEAD is when the Writer runs.
+    #[must_use]
+    pub fn with_expected_head(mut self, head: Oid) -> Self {
+        self.expected_head = Some(head);
+        self
     }
 
     /// Run `hook` after the Commit object is written and before HEAD moves,
@@ -553,6 +567,15 @@ impl<'a> Writer<'a> {
             Err(error) if error.code() == ErrorCode::UnbornBranch => None,
             Err(error) => return Err(error.into()),
         };
+        if let Some(expected) = &self.expected_head {
+            let actual = parent.map(Oid::from_git).transpose()?;
+            if actual.as_ref() != Some(expected) {
+                return Err(Error::HeadMoved {
+                    expected: Some(expected.clone()),
+                    actual,
+                });
+            }
+        }
         let head = parent
             .map(|id| repository.find_commit(id)?.tree())
             .transpose()?;
@@ -820,7 +843,7 @@ fn requested_changes(
     Ok(implied)
 }
 
-fn open_repository(space: &Space) -> Result<Repository, Error> {
+pub(crate) fn open_repository(space: &Space) -> Result<Repository, Error> {
     let repository = Repository::open(space.root())?;
     if repository.object_format() != ObjectFormat::Sha256 {
         return Err(Error::Validation(
@@ -1098,7 +1121,7 @@ fn candidate_tree<'a>(
     Ok((index.write_tree_to(repository)?, written))
 }
 
-fn tree_diff(
+pub(crate) fn tree_diff(
     repository: &Repository,
     head: Option<&Tree<'_>>,
     candidate: &Tree<'_>,
