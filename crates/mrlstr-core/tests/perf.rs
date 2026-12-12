@@ -41,7 +41,10 @@ fn insert_10k_and_index() -> TestResult {
     eprintln!(
         "PERF_PHASE insert_10k_and_index: write={:.3}s index={:.3}s",
         written.as_secs_f64(),
-        (elapsed - written).as_secs_f64()
+        elapsed
+            .checked_sub(written)
+            .ok_or("measurement clock went backwards")?
+            .as_secs_f64()
     );
     assert_eq!(
         index.items_in_list(common::space_id(), list_id)?.len(),
