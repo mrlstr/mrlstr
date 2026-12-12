@@ -114,6 +114,7 @@ fn core_end_to_end_readable_history() -> TestResult {
     let created = list::create(
         &space,
         ListInput {
+            completable: false,
             name: "Reading".into(),
             kind: Kind::Checklist,
             fields: vec![],

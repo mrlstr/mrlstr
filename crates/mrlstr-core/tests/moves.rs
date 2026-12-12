@@ -67,6 +67,7 @@ impl MoveFixture {
             secret: false,
         };
         let input = |name: &str| ListInput {
+            completable: false,
             name: name.into(),
             kind: Kind::Checklist,
             fields: vec![field.clone()],
@@ -190,6 +191,7 @@ fn move_rejects_fields_absent_from_destination_schema() -> TestResult {
         &fixture.target,
         fixture.to.list_id,
         mrlstr_core::ListSchema {
+            completable: false,
             name: None,
             fields: vec![],
             commit_template: None,
@@ -334,6 +336,7 @@ fn moves_preserve_ulids_and_share_one_batch() -> TestResult {
         Grant::implicit_human(b_id, actor.identity())?,
     ];
     let input = |name: &str| ListInput {
+        completable: false,
         name: name.into(),
         kind: Kind::Checklist,
         fields: vec![],
@@ -433,6 +436,7 @@ fn moves_keep_secret_values_inside_their_space_and_secrecy() -> TestResult {
         list::create(
             space,
             ListInput {
+                completable: false,
                 name: name.into(),
                 kind: Kind::Checklist,
                 fields: vec![Field {

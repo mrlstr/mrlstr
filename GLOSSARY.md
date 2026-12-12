@@ -14,6 +14,7 @@ _Avoid_: Project, folder
 
 **List**:
 A named collection of **Items** with **Fields**, **Views**, and a default **Kind**.
+A completable List lets its Items have a completion state; Checklist Lists are always completable.
 
 **Item**:
 An independently editable entry in a **List**, with a title, values, and notes.

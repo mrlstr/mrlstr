@@ -155,6 +155,9 @@ pub struct ListManifest {
     pub name: String,
     /// Default presentation.
     pub kind: Kind,
+    /// Explicit completion opt-in; Checklist Lists are completable regardless.
+    #[serde(default)]
+    pub completable: bool,
     /// Ordered Field definitions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Field>,
@@ -314,6 +317,11 @@ impl SpaceManifest {
 }
 
 impl ListManifest {
+    /// Whether Items may carry `done`, including the implicit Checklist opt-in.
+    pub fn is_completable(&self) -> bool {
+        self.completable || self.kind == Kind::Checklist
+    }
+
     /// Read a supported manifest or retain a future format as opaque read-only data.
     ///
     /// # Errors

@@ -9,6 +9,35 @@ const ITEM: &str = "---\ncreated: \"2026-12-11T09:00:00Z\"\ndone: false\nid: \"0
 const CONTEXT: &str = "---\nauthor: \"human:01ARZ3NDEKTSV4RRFFQ69G5FAV\"\nexpires: \"2026-12-18T09:00:00Z\"\nupdated: \"2026-12-11T09:00:00Z\"\n---\nContinue with chapter four next session.\n";
 
 #[test]
+fn done_requires_a_completable_list() -> Result<(), Box<dyn Error>> {
+    for kind in ["checklist", "table", "kanban", "cards"] {
+        for opt_in in ["", "completable = false\n", "completable = true\n"] {
+            let list =
+                ListManifest::parse(&format!("{opt_in}{}", LIST.replace("checklist", kind)))?;
+            for done in [false, true] {
+                let input = ITEM.replace("done: false", &format!("done: {done}"));
+                if kind == "checklist" || opt_in == "completable = true\n" {
+                    let item = ItemDocument::parse(&input, &list)?;
+                    assert_eq!(item.done, Some(done));
+                    assert_eq!(item.to_markdown(&list)?, input);
+                } else {
+                    assert!(
+                        matches!(ItemDocument::parse(&input, &list), Err(mrlstr_core::Error::Validation(message)) if message == "done is allowed only for Checklist Lists until opt-in is specified")
+                    );
+                    let mut item =
+                        ItemDocument::parse(&input.replace(&format!("done: {done}\n"), ""), &list)?;
+                    item.done = Some(done);
+                    assert!(
+                        matches!(item.to_markdown(&list), Err(mrlstr_core::Error::Validation(message)) if message == "done is allowed only for Checklist Lists until opt-in is specified")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn serializer_deterministic_lf() -> Result<(), Box<dyn Error>> {
     let list = ListManifest::parse(LIST)?;
     let item = ItemDocument::parse(ITEM, &list)?;

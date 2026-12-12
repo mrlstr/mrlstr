@@ -137,6 +137,7 @@ Keys match `^[a-z][a-z0-9_]*$`, are unique in a List, and cannot be any of
 `id`, `title`, `done`, `sort`, `created`, `parent`.
 `[[views]]` is reserved and round-tripped; filtering and rendering are M2.
 `[commit] template` is the Commit Template reservation, validated on schema save.
+Optional `completable = true` permits Item `done` values (default false); Checklist Lists are implicitly completable even when the key is omitted or false.
 
 ### Item `items/01ARZ3NDEKTSV4RRFFQ69G5FAY.md`
 

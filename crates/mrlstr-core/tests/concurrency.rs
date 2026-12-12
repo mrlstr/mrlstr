@@ -18,6 +18,7 @@ use ulid::Ulid;
 
 fn list_input(name: &str) -> ListInput {
     ListInput {
+        completable: false,
         name: name.into(),
         kind: Kind::Checklist,
         fields: vec![],
