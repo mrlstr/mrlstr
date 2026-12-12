@@ -1,0 +1,561 @@
+//! Native notifications and deterministic debounce/concurrency seams.
+
+use std::{
+    fs,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use mrlstr_core::{
+    Actor, Author, Grant, Index, ItemInput, Kind, ListInput, Profile, Space, SpaceInput, SyncMode,
+    Watcher, WatcherConfig, WatcherEvent, item, list, profile, space,
+};
+use notify::{Event, EventKind, event::Flag};
+use ulid::Ulid;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    profile: Profile,
+    space: Space,
+    actor: Actor,
+    grant: Grant,
+    list: Ulid,
+    item: Ulid,
+    path: String,
+    original: Vec<u8>,
+    index: Arc<Mutex<Index>>,
+}
+
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let mut profile = profile::create(
+            &dir.path().join("profile"),
+            Author {
+                name: "Watcher test".into(),
+                email: "watcher@example.test".into(),
+            },
+        )?;
+        let actor = Actor::human(profile.manifest());
+        let space = space::create(
+            &mut profile,
+            SpaceInput {
+                name: "Home".into(),
+                icon: "home".into(),
+                color: "blue".into(),
+                confirm_deletes: true,
+            },
+            &actor,
+        )?
+        .value;
+        let grant = Grant::implicit_human(space.id().ok_or("missing Space id")?, actor.identity())?;
+        let list = list::create(
+            &space,
+            ListInput {
+                name: "Reading".into(),
+                kind: Kind::Checklist,
+                fields: vec![],
+                commit_template: None,
+            },
+            &actor,
+            &grant,
+        )?
+        .value
+        .manifest
+        .id;
+        let item = item::add(
+            &space,
+            list,
+            vec![ItemInput {
+                title: "First".into(),
+                ..ItemInput::default()
+            }],
+            &actor,
+            &grant,
+        )?
+        .value[0]
+            .id;
+        let path = format!("lists/reading/items/{item}.md");
+        let original = fs::read(space.root().join(&path))?;
+        let mut index = Index::open_path(&dir.path().join("index.sqlite"))?;
+        index.sync_space(&space)?;
+        Ok(Self {
+            _dir: dir,
+            profile,
+            space,
+            actor,
+            grant,
+            list,
+            item,
+            path,
+            original,
+            index: Arc::new(Mutex::new(index)),
+        })
+    }
+
+    fn config() -> WatcherConfig {
+        WatcherConfig {
+            debounce: Duration::from_millis(50),
+            spaces: vec![],
+        }
+    }
+
+    fn watch(&self) -> TestResult<(Watcher, mpsc::Receiver<WatcherEvent>)> {
+        let watcher = Watcher::start(&self.profile, Arc::clone(&self.index), Self::config())?;
+        let events = watcher.subscribe();
+        Ok((watcher, events))
+    }
+
+    fn head(&self) -> TestResult<String> {
+        Ok(git2::Repository::open(self.space.root())?
+            .head()?
+            .peel_to_commit()?
+            .id()
+            .to_string())
+    }
+
+    fn edit(&self, title: &str) -> TestResult {
+        let bytes = String::from_utf8(self.original.clone())?.replace("First", title);
+        fs::write(self.space.root().join(&self.path), bytes)?;
+        Ok(())
+    }
+
+    fn title(&self) -> TestResult<String> {
+        Ok(self
+            .index
+            .lock()
+            .map_err(|_| "poisoned index")?
+            .item(self.grant.space_id(), self.item)?
+            .ok_or("missing Item")?
+            .title)
+    }
+
+    fn touched(&self) -> Event {
+        Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(self.space.root().join(&self.path))
+    }
+}
+
+fn receive(events: &mpsc::Receiver<WatcherEvent>) -> TestResult<WatcherEvent> {
+    Ok(events.recv_timeout(TIMEOUT)?)
+}
+
+fn quiet_reports(events: &mpsc::Receiver<WatcherEvent>) -> Vec<WatcherEvent> {
+    let mut reports = Vec::new();
+    while let Ok(event) = events.recv_timeout(Duration::from_secs(1)) {
+        reports.push(event);
+    }
+    reports
+}
+
+#[test]
+fn watcher_external_changes() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    fixture.edit("External")?;
+    let changed = receive(&events)?;
+    assert_eq!(changed.space_id, fixture.grant.space_id());
+    assert!(changed.report.dirty_worktree);
+    assert_eq!(changed.report.external_changes, vec![fixture.path.clone()]);
+    assert_eq!(fixture.title()?, "External");
+    assert_eq!(fixture.head()?, head);
+    assert_eq!(quiet_reports(&events), []);
+    fs::write(fixture.space.root().join(&fixture.path), &fixture.original)?;
+    let restored = receive(&events)?;
+    assert!(restored.generation > changed.generation);
+    assert!(!restored.report.dirty_worktree);
+    assert_eq!(restored.report.external_changes, Vec::<String>::new());
+    assert_eq!(fixture.title()?, "First");
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn debounced_burst_reindexes_once_equal_to_rebuild() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    for n in 0..20 {
+        let id = Ulid::generate();
+        let bytes = String::from_utf8(fixture.original.clone())?
+            .replace(&fixture.item.to_string(), &id.to_string())
+            .replace("First", &format!("Burst {n}"));
+        fs::write(
+            fixture
+                .space
+                .root()
+                .join(format!("lists/reading/items/{id}.md")),
+            bytes,
+        )?;
+    }
+    let first = receive(&events)?;
+    assert_ne!(first.report.mode, SyncMode::NoOp);
+    assert_eq!(first.report.external_changes.len(), 20);
+    let later = quiet_reports(&events);
+    assert_eq!(
+        1 + later
+            .iter()
+            .filter(|event| event.report.mode != SyncMode::NoOp)
+            .count(),
+        1
+    );
+    let mut index = fixture.index.lock().map_err(|_| "poisoned index")?;
+    let observed = index.logical_rows()?;
+    assert_eq!(
+        index
+            .items_in_list(fixture.grant.space_id(), fixture.list)?
+            .len(),
+        21
+    );
+    index.rebuild_space(&fixture.space)?;
+    assert_eq!(observed, index.logical_rows()?);
+    drop(index);
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn core_writes_do_not_reindex_twice() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (watcher, events) = fixture.watch()?;
+    let mut index = fixture.index.lock().map_err(|_| "poisoned index")?;
+    let write = item::add(
+        &fixture.space,
+        fixture.list,
+        vec![ItemInput {
+            title: "Core".into(),
+            ..ItemInput::default()
+        }],
+        &fixture.actor,
+        &fixture.grant,
+    )?;
+    let report = index.after_write(&fixture.space, &write)?;
+    assert_ne!(report.mode, SyncMode::NoOp);
+    let head = fixture.head()?;
+    let snapshot = index.logical_rows()?;
+    drop(index);
+    let observed = receive(&events)?;
+    assert_eq!(observed.report.mode, SyncMode::NoOp);
+    assert!(
+        quiet_reports(&events)
+            .iter()
+            .all(|event| event.report.mode == SyncMode::NoOp)
+    );
+    assert_eq!(
+        snapshot,
+        fixture
+            .index
+            .lock()
+            .map_err(|_| "poisoned index")?
+            .logical_rows()?
+    );
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn overflow_triggers_rescan() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    watcher.inject(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    assert_eq!(receive(&events)?.report.mode, SyncMode::Rebuild);
+    let errors = watcher.subscribe_errors();
+    watcher.inject(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+    assert!(matches!(
+        errors.recv_timeout(TIMEOUT)?.error.as_ref(),
+        mrlstr_core::watcher::WatcherError::Notify(_)
+    ));
+    assert_eq!(receive(&events)?.report.mode, SyncMode::Rebuild);
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn head_change_triggers_sync() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (watcher, events) = fixture.watch()?;
+    // Only the branch ref changes: no managed-file event can mask a missing
+    // HEAD/refs watch, and this bypasses both Writer and after_write.
+    let repo = git2::Repository::open(fixture.space.root())?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let signature = fixture.actor.signature(mrlstr_core::Clock::System)?;
+    let oid = repo
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "External commit",
+            &parent.tree()?,
+            &[&parent],
+        )?
+        .to_string();
+    let event = receive(&events)?;
+    assert!(matches!(event.report.mode, SyncMode::Incremental { .. }));
+    let snapshot = fixture
+        .index
+        .lock()
+        .map_err(|_| "poisoned index")?
+        .logical_rows()?;
+    assert_eq!(snapshot.tables["meta"][0]["head_oid"], oid);
+    assert_eq!(fixture.head()?, oid);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn events_during_sync_are_not_dropped() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (started_tx, started_rx) = mpsc::sync_channel(0);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+    let watcher = Watcher::start_with_hook(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        Fixture::config(),
+        move |_, generation| {
+            if generation == 1 {
+                started_tx.send(()).expect("start receiver");
+                resume_rx.recv_timeout(TIMEOUT).expect("resume first sync");
+            }
+        },
+    )?;
+    let events = watcher.subscribe();
+    fixture.edit("During one")?;
+    started_rx.recv_timeout(TIMEOUT)?;
+    fixture.edit("During two")?;
+    watcher.inject(Ok(fixture.touched()));
+    resume_tx.send(())?;
+    let first = receive(&events)?;
+    let next = receive(&events)?;
+    assert_eq!(first.generation, 1);
+    assert_eq!(next.generation, 2);
+    assert_eq!(fixture.title()?, "During two");
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn stop_joins_cleanly() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    watcher.inject(Ok(fixture.touched()));
+    let started = Instant::now();
+    watcher.stop()?;
+    assert!(started.elapsed() < TIMEOUT);
+    assert!(matches!(
+        events.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(fixture.head()?, head);
+    let (watcher, events) = fixture.watch()?;
+    drop(watcher);
+    assert!(matches!(
+        events.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    Ok(())
+}
+
+#[test]
+fn ignored_paths_do_not_start_a_generation() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    for path in [
+        ".git/index",
+        ".git/index.lock",
+        ".git/objects/aa/object",
+        ".git/mrlstr-write.lock",
+        ".git/refs/heads/main.lock",
+        "README.md",
+    ] {
+        watcher.inject(Ok(
+            Event::new(EventKind::Any).add_path(fixture.space.root().join(path))
+        ));
+    }
+    watcher.inject(Ok(Event::new(EventKind::Access(
+        notify::event::AccessKind::Read,
+    ))
+    .add_path(fixture.space.root().join(&fixture.path))));
+    watcher.inject(Ok(fixture.touched()));
+    let event = receive(&events)?;
+    assert_eq!(event.generation, 1);
+    assert_eq!(event.report.mode, SyncMode::NoOp);
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn failed_external_parse_is_reported_and_repaired() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    let errors = watcher.subscribe_errors();
+    fs::write(
+        fixture.space.root().join(&fixture.path),
+        b"invalid front matter",
+    )?;
+    let failure = errors.recv_timeout(TIMEOUT)?;
+    assert_eq!(failure.space_id, fixture.space.id());
+    assert!(matches!(
+        failure.error.as_ref(),
+        mrlstr_core::watcher::WatcherError::Core(mrlstr_core::Error::IndexParse { .. })
+    ));
+    assert_eq!(fixture.title()?, "First");
+    fixture.edit("Repaired")?;
+    let repaired = receive(&events)?;
+    assert_eq!(repaired.generation, 2);
+    assert_eq!(fixture.title()?, "Repaired");
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn unclassifiable_events_rescan_and_broadcast() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    let second = watcher.subscribe();
+    for event in [
+        Event::new(EventKind::Other).add_path(fixture.space.root().join(&fixture.path)),
+        Event::new(EventKind::Any),
+        Event::new(EventKind::Other).add_path(fixture.space.root().to_path_buf()),
+    ] {
+        watcher.inject(Ok(event));
+        let report = receive(&events)?;
+        assert_eq!(report.report.mode, SyncMode::Rebuild);
+        assert_eq!(report, receive(&second)?);
+    }
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn atomic_external_replacement_is_observed() -> TestResult {
+    use std::io::Write as _;
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    let path = fixture.space.root().join(&fixture.path);
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing parent")?)?;
+    temporary.write_all(
+        String::from_utf8(fixture.original.clone())?
+            .replace("First", "Atomic")
+            .as_bytes(),
+    )?;
+    temporary.persist(path)?;
+    let report = receive(&events)?;
+    assert_eq!(report.report.external_changes, vec![fixture.path.clone()]);
+    assert_eq!(fixture.title()?, "Atomic");
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_drive_and_path_casing_match_watch_roots() -> TestResult {
+    let fixture = Fixture::new()?;
+    let head = fixture.head()?;
+    let (watcher, events) = fixture.watch()?;
+    let upper = std::path::PathBuf::from(
+        fixture
+            .space
+            .root()
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_uppercase(),
+    );
+    watcher.inject(Ok(Event::new(EventKind::Modify(
+        notify::event::ModifyKind::Any,
+    ))
+    .add_path(upper.join(".GIT").join("HEAD"))));
+    assert_eq!(receive(&events)?.report.mode, SyncMode::NoOp);
+    watcher.inject(Ok(Event::new(EventKind::Modify(
+        notify::event::ModifyKind::Any,
+    ))
+    .add_path(upper.join(fixture.path.to_uppercase()))));
+    assert_eq!(receive(&events)?.report.mode, SyncMode::NoOp);
+    assert_eq!(fixture.head()?, head);
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn registered_spaces_have_independent_generations_and_selection() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    let other = space::create(
+        &mut fixture.profile,
+        SpaceInput {
+            name: "Work".into(),
+            icon: "work".into(),
+            color: "blue".into(),
+            confirm_deletes: true,
+        },
+        &fixture.actor,
+    )?
+    .value;
+    let other_id = other.id().ok_or("missing other id")?;
+    let head = fixture.head()?;
+    let other_head = git2::Repository::open(other.root())?
+        .head()?
+        .peel_to_commit()?
+        .id();
+    fixture
+        .index
+        .lock()
+        .map_err(|_| "poisoned index")?
+        .sync_space(&other)?;
+    let (watcher, events) = fixture.watch()?;
+    fixture.edit("Home edit")?;
+    let path = other.root().join("_space.toml");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace("Work", "External work"),
+    )?;
+    let first = receive(&events)?;
+    let second = receive(&events)?;
+    assert_ne!(first.space_id, second.space_id);
+    for event in [first, second] {
+        assert_eq!(event.generation, 1);
+        assert!(event.report.dirty_worktree);
+        assert!(event.space_id == other_id || event.space_id == fixture.grant.space_id());
+    }
+    watcher.stop()?;
+    let watcher = Watcher::start(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        WatcherConfig {
+            spaces: vec![other_id],
+            ..Fixture::config()
+        },
+    )?;
+    let events = watcher.subscribe();
+    watcher.inject(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    assert_eq!(receive(&events)?.space_id, other_id);
+    assert_eq!(quiet_reports(&events), []);
+    watcher.stop()?;
+    assert_eq!(fixture.head()?, head);
+    assert_eq!(
+        git2::Repository::open(other.root())?
+            .head()?
+            .peel_to_commit()?
+            .id(),
+        other_head
+    );
+    Ok(())
+}
