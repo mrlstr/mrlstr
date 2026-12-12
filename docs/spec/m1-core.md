@@ -603,11 +603,12 @@ Cargo workspace membership needs no change for the schema-only pnpm package.
 
 ## Open items
 
-- ASCII slug fallback/device-name rules, Context key grammar, 2 MiB cap,
-  100 ms debounce, and exact SQL/signature shapes are draft
-  elaborations where the recorded decisions do not supply exact values.
-- Checklist opt-in has no agreed format key; non-checklist `done` stays
-  rejected until that key is specified. Secret writes/conversion stay blocked.
-- Confirm Commit Template activation timing (reservation/design in M1 versus
-  executable rendering), storage-error payloads, and cross-Space partial
-  publication reporting before implementing the relevant tickets.
+- Resolved at M1 wrap-up (see `docs/DECISIONS.md`, "M1 wrap-up"): slug and
+  device-name rules, Context key grammar, the 2 MiB cap, the 100 ms debounce,
+  the index SQL, cross-Space partial publication reporting
+  (`MoveResult`/`UndoResult`), and storage-error payloads (`Error::Published`)
+  are settled by the merged tickets. Commit Templates remain a validated
+  reservation in M1; rendering is deferred to the desktop milestone.
+- Checklist opt-in: `completable = true` in `_list.toml` is the agreed key
+  (issue #29); until it lands, non-checklist `done` stays rejected. Secret
+  writes and secrecy conversion stay blocked until encryption exists.
