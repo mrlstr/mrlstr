@@ -481,6 +481,53 @@ impl<'a> Writer<'a> {
         self
     }
 
+    /// Validate a request without writing objects, files, index entries, or HEAD.
+    ///
+    /// Cross-Space operations call this on both sides before publication.
+    /// Publication repeats every check because external state can change.
+    pub fn preflight(
+        &self,
+        actor: &Actor,
+        grant: &Grant,
+        request: &CommitRequest,
+    ) -> Result<(), Error> {
+        let manifest = self.space.writable_manifest()?;
+        if self.space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
+            return Err(Error::Permission {
+                path: String::new(),
+                level: crate::RuleLevel::None,
+            });
+        }
+        subject::validate_subject(&request.subject)?;
+        check_sizes(&request.changes)?;
+        actor.signature(self.clock)?;
+        let repository = open_repository(self.space)?;
+        let head = match repository.head() {
+            Ok(head) => Some(head.peel_to_tree()?),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        if repository.head_detached()? {
+            return Err(Error::Validation("HEAD must be on a branch".into()));
+        }
+        ensure_clean(
+            &repository,
+            self.space.root(),
+            head.is_none(),
+            &request.changes,
+        )?;
+        validate_changes(self.space.root(), head.as_ref(), &request.changes)?;
+        reject_case_aliases(&repository, head.as_ref(), &request.changes)?;
+        check_space_manifest(&manifest, &request.changes)?;
+        let requested = requested_changes(head.as_ref(), &request.changes)?;
+        grant.check(&requested)?;
+        confirm_deletions(actor, &manifest, request, &requested)?;
+        if requested.is_empty() {
+            return Err(Error::Validation("no changes to commit".into()));
+        }
+        Ok(())
+    }
+
     /// Commit prepared changes as `actor` under `grant`; see the module docs
     /// for the exact order of checks.
     ///

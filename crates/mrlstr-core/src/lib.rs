@@ -13,7 +13,9 @@ pub mod document;
 pub mod domain;
 pub mod error;
 pub mod format;
+pub mod fractional;
 pub mod index;
+pub mod item;
 pub mod list;
 pub mod manifest;
 pub mod oid;
@@ -29,9 +31,10 @@ pub use commit::{
     Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,
 };
 pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
-pub use domain::{GrantLevel, Item, Kind, Space};
+pub use domain::{GrantLevel, Kind};
 pub use error::Error;
 pub use format::FormatState;
+pub use item::{Item, ItemInput, ItemPatch, ListRef, MoveResult};
 pub use list::{List, ListInput, ListSchema};
 pub use manifest::{
     Author, CommitTemplate, FORMAT, Field, FieldType, ListManifest, ProfileManifest, SpaceManifest,
@@ -40,5 +43,6 @@ pub use manifest::{
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
 pub use profile::Profile;
+pub use space::Space;
 pub use space::{SpaceInput, SpaceSummary};
 pub use subject::{SubjectContext, render_subject};
