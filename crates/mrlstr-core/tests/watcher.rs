@@ -437,12 +437,10 @@ fn ignored_paths_do_not_start_a_generation() -> TestResult {
     let head = fixture.head()?;
     let (watcher, events) = fixture.watch()?;
     for path in [
-        ".git/index",
         ".git/index.lock",
         ".git/objects/aa/object",
         ".git/mrlstr-write.lock",
         ".git/refs/heads/main.lock",
-        "README.md",
     ] {
         watcher.inject(Ok(
             Event::new(EventKind::Any).add_path(fixture.space.root().join(path))
@@ -621,5 +619,130 @@ fn registered_spaces_have_independent_generations_and_selection() -> TestResult 
             .id(),
         other_head
     );
+    Ok(())
+}
+
+#[test]
+fn selected_space_skips_unreadable_candidates_but_all_is_strict() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    fixture.profile.update(|manifest| {
+        manifest.spaces.push(mrlstr_core::SpaceReference {
+            name: "Broken".into(),
+            slug: "broken".into(),
+            path: "broken".into(),
+        });
+        Ok(())
+    })?;
+    assert!(fixture.watch().is_err());
+    let watcher = Watcher::start(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        WatcherConfig {
+            spaces: vec![fixture.grant.space_id()],
+            ..Fixture::config()
+        },
+    )?;
+    watcher.stop()?;
+    let missing = Ulid::generate();
+    let error = Watcher::start(
+        &fixture.profile,
+        Arc::clone(&fixture.index),
+        WatcherConfig {
+            spaces: vec![missing],
+            ..Fixture::config()
+        },
+    )
+    .expect_err("missing selection");
+    assert!(error.to_string().contains(&missing.to_string()));
+    Ok(())
+}
+
+#[test]
+fn linked_worktree_common_ref_change_updates_head_metadata() -> TestResult {
+    let fixture = Fixture::new()?;
+    let main = fixture._dir.path().join("main-repository");
+    fs::rename(fixture.space.root(), &main)?;
+    let repo = git2::Repository::open(&main)?;
+    repo.worktree("linked", fixture.space.root(), None)?;
+    let linked = git2::Repository::open(fixture.space.root())?;
+    assert_ne!(linked.path(), linked.commondir());
+    let (watcher, events) = fixture.watch()?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let signature = fixture.actor.signature(mrlstr_core::Clock::System)?;
+    let oid = repo.commit(
+        None,
+        &signature,
+        &signature,
+        "External shared ref",
+        &parent.tree()?,
+        &[&parent],
+    )?;
+    repo.find_reference("refs/heads/linked")?
+        .set_target(oid, "external update")?;
+    let event = receive(&events)?;
+    assert!(matches!(event.report.mode, SyncMode::Incremental { .. }));
+    let snapshot = fixture
+        .index
+        .lock()
+        .map_err(|_| "poisoned index")?
+        .logical_rows()?;
+    assert_eq!(snapshot.tables["meta"][0]["head_oid"], oid.to_string());
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn unstage_index_replacement_clears_external_changes() -> TestResult {
+    let fixture = Fixture::new()?;
+    let repo = git2::Repository::open(fixture.space.root())?;
+    fixture.edit("Staged")?;
+    let mut git_index = repo.index()?;
+    git_index.add_path(std::path::Path::new(&fixture.path))?;
+    git_index.write()?;
+    fs::write(fixture.space.root().join(&fixture.path), &fixture.original)?;
+    let (watcher, events) = fixture.watch()?;
+    watcher.inject(Ok(fixture.touched()));
+    assert!(receive(&events)?.report.dirty_worktree);
+    git_index.read_tree(&repo.head()?.peel_to_tree()?)?;
+    git_index.write()?;
+    let restored = receive(&events)?;
+    assert!(!restored.report.dirty_worktree);
+    assert!(restored.report.external_changes.is_empty());
+    watcher.stop()?;
+    Ok(())
+}
+
+#[test]
+fn restoring_last_tracked_unmanaged_path_clears_external_changes() -> TestResult {
+    let fixture = Fixture::new()?;
+    let repo = git2::Repository::open(fixture.space.root())?;
+    let readme = fixture.space.root().join("README.md");
+    fs::write(&readme, "Original\n")?;
+    let mut git_index = repo.index()?;
+    git_index.add_path(std::path::Path::new("README.md"))?;
+    let tree = repo.find_tree(git_index.write_tree()?)?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let signature = fixture.actor.signature(mrlstr_core::Clock::System)?;
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "Track README",
+        &tree,
+        &[&parent],
+    )?;
+    git_index.write()?;
+    fs::write(&readme, "External\n")?;
+    fixture.edit("External")?;
+    let (watcher, events) = fixture.watch()?;
+    watcher.inject(Ok(fixture.touched()));
+    assert_eq!(receive(&events)?.report.external_changes.len(), 2);
+    fs::write(fixture.space.root().join(&fixture.path), &fixture.original)?;
+    assert_eq!(receive(&events)?.report.external_changes, vec!["README.md"]);
+    fs::write(&readme, "Original\n")?;
+    let restored = receive(&events)?;
+    assert!(!restored.report.dirty_worktree);
+    assert!(restored.report.external_changes.is_empty());
+    watcher.stop()?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Debounced Space projections; filesystem notifications never create Commits.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, mpsc},
     thread::{self, JoinHandle},
@@ -83,6 +83,7 @@ struct Location {
     id: Ulid,
     root: PathBuf,
     git: PathBuf,
+    common: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +171,7 @@ impl Inbox {
                     }
                     let mut classified = false;
                     for location in locations {
-                        match classify(location, path) {
+                        match classify(location, path, event.kind) {
                             Classification::Touched | Classification::HeadChange => {
                                 let rebuild =
                                     matches!(event.kind, EventKind::Other | EventKind::Any);
@@ -243,7 +244,7 @@ impl Watcher {
     ///
     /// # Errors
     /// Returns native watch/setup failures, invalid Profile/Space errors,
-    /// [`WatcherError::Spawn`], or `NotFound` for an unregistered selected id.
+    /// [`WatcherError::Spawn`], or Validation listing selected ids not found.
     pub fn start(
         profile: &Profile,
         index: Arc<Mutex<Index>>,
@@ -274,10 +275,18 @@ impl Watcher {
         let mut spaces = BTreeMap::new();
         let mut locations = Vec::new();
         for reference in &profile.manifest().spaces {
-            let space = Space::open(&profile.paths().data.join(&reference.path))?;
-            let id = space.id().ok_or_else(|| {
-                crate::Error::Validation("cannot watch an unsupported Space format".into())
-            })?;
+            let candidate =
+                Space::open(&profile.paths().data.join(&reference.path)).and_then(|space| {
+                    let id = space.id().ok_or_else(|| {
+                        crate::Error::Validation("cannot watch an unsupported Space format".into())
+                    })?;
+                    Ok((space, id))
+                });
+            let (space, id) = match candidate {
+                Ok(candidate) => candidate,
+                Err(_) if !selected.is_empty() => continue,
+                Err(error) => return Err(error.into()),
+            };
             if !selected.is_empty() && !selected.contains(&id) {
                 continue;
             }
@@ -285,6 +294,12 @@ impl Watcher {
             locations.push(Location {
                 id,
                 root: normalize(space.root()),
+                common: normalize(
+                    &repository
+                        .commondir()
+                        .canonicalize()
+                        .map_err(crate::Error::from)?,
+                ),
                 git: normalize(
                     &repository
                         .path()
@@ -294,19 +309,33 @@ impl Watcher {
             });
             spaces.insert(id, space);
         }
-        if selected.into_iter().any(|id| !spaces.contains_key(&id)) {
-            return Err(crate::Error::NotFound.into());
+        let missing: BTreeSet<_> = selected
+            .into_iter()
+            .filter(|id| !spaces.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(crate::Error::Validation(format!(
+                "selected Spaces not found: {}",
+                missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .into());
         }
         let locations = Arc::new(locations);
         let inbox = Arc::new(Inbox::default());
         let events = Arc::clone(&inbox);
         let roots = Arc::clone(&locations);
         let mut native = notify::recommended_watcher(move |event| events.receive(&roots, event))?;
-        for space in spaces.values() {
-            native.watch(space.root(), RecursiveMode::Recursive)?;
-            let repository = git2::Repository::open(space.root()).map_err(crate::Error::from)?;
-            if !repository.path().starts_with(space.root()) {
-                native.watch(repository.path(), RecursiveMode::Recursive)?;
+        let mut watched = BTreeSet::new();
+        for location in locations.iter() {
+            native.watch(&location.root, RecursiveMode::Recursive)?;
+            for git in [&location.git, &location.common] {
+                if !git.starts_with(&location.root) && watched.insert(git.clone()) {
+                    native.watch(git, RecursiveMode::Recursive)?;
+                }
             }
         }
         let shared = Arc::clone(&inbox);
@@ -492,10 +521,23 @@ enum Classification {
     Outside,
 }
 
-fn classify(location: &Location, path: &Path) -> Classification {
+fn classify(location: &Location, path: &Path, kind: EventKind) -> Classification {
     let path = normalize(path);
-    if let Ok(relative) = path.strip_prefix(&location.git) {
+    for git in [&location.git, &location.common] {
+        let Ok(relative) = path.strip_prefix(git) else {
+            continue;
+        };
         let name = relative.to_string_lossy().replace('\\', "/");
+        if name == "index" && git == &location.git {
+            return if matches!(
+                kind,
+                EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            ) {
+                Classification::Touched
+            } else {
+                Classification::Ignored
+            };
+        }
         return if name.eq_ignore_ascii_case("HEAD")
             || name == "packed-refs"
             || (name.starts_with("refs/heads/")
@@ -515,15 +557,16 @@ fn classify(location: &Location, path: &Path) -> Classification {
     if relative.as_os_str().is_empty() {
         return Classification::Unclassifiable;
     }
-    let name = relative.to_string_lossy().replace('\\', "/");
-    let first = name.split('/').next().unwrap_or_default();
-    if first.eq_ignore_ascii_case("_space.toml")
-        || first.eq_ignore_ascii_case("lists")
-        || first.eq_ignore_ascii_case("context")
+    if relative
+        .components()
+        .next()
+        .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
     {
-        Classification::Touched
-    } else {
         Classification::Ignored
+    } else {
+        // Tracked unmanaged files affect external state too. Untracked junk
+        // costs a status scan but is discarded by the index's clean fast path.
+        Classification::Touched
     }
 }
 
