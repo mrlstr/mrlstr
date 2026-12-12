@@ -19,7 +19,7 @@ Secret envelopes are reserved only;
 encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
-No history operations, authentication, pairing, sync, or
+No authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
@@ -45,6 +45,8 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
   call `Index::after_write` or `sync_space` after each published Commit. Indexed
   reads are trusted storage APIs, not Agent-facing authorization shortcuts.
 - `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
+- `crates/mrlstr-core::history`: Commit log with Read filtering, revert Commit,
+  undo Batch across Spaces, and restore List by ULID, all through the Writer.
 
 ## Build
 
