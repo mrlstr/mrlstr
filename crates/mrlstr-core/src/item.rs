@@ -316,6 +316,61 @@ fn reject_secret_writes<'a>(values: impl IntoIterator<Item = &'a FieldValue>) ->
     Ok(())
 }
 
+/// Conflict if any target-Space Item, outside the `skip` List, has a moved ULID.
+fn reject_target_collisions(
+    target: &Space,
+    skip: Option<Ulid>,
+    moved: &HashSet<Ulid>,
+) -> Result<(), Error> {
+    for list in list::manifests(target)? {
+        if skip == Some(list.manifest.id) {
+            continue;
+        }
+        for item in list::documents(target, &list)? {
+            if moved.contains(&item.id) {
+                return Err(Error::Conflict {
+                    items: vec![item.id],
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject a move that would carry a populated value across a Space or a
+/// secrecy boundary.
+///
+/// Each Space has its own key (ADR 0003) and re-encryption does not exist, so
+/// an envelope is only meaningful in its own Space; reparsing would also turn
+/// envelope-looking plaintext into a secret value or expose an envelope as text.
+fn reject_secret_crossings(
+    item: &Item,
+    source: &list::List,
+    target: &list::List,
+    cross_space: bool,
+) -> Result<(), Error> {
+    let secret = |list: &list::List, key: &str| {
+        list.manifest
+            .fields
+            .iter()
+            .any(|field| field.key == key && field.secret)
+    };
+    for key in item.fields.keys() {
+        let from = secret(source, key);
+        if from && cross_space {
+            return Err(Error::Validation(
+                "cannot move secret values across Spaces until re-encryption exists".into(),
+            ));
+        }
+        if from != secret(target, key) {
+            return Err(Error::Validation(
+                "cannot move a value between secret and non-secret Fields".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Move Items in one Space Commit, or copy then delete across two Spaces.
 ///
 /// Both Writers preflight before either publishes. After publication, failures
@@ -323,7 +378,9 @@ fn reject_secret_writes<'a>(values: impl IntoIterator<Item = &'a FieldValue>) ->
 ///
 /// # Errors
 /// Before publication: [`Error::Validation`] for a move onto the same List,
-/// duplicate ULIDs, or Items invalid under the target schema;
+/// duplicate ULIDs, a populated secret value moving to another Space, a
+/// populated value moving between a secret and a non-secret Field, or Items
+/// invalid under the target schema;
 /// [`Error::Permission`] without an Actor-bound Grant for either Space;
 /// [`Error::NotFound`] for an unknown Space, List, or Item;
 /// [`Error::Conflict`] when a target Item already has a moved ULID; and any
@@ -363,22 +420,22 @@ pub fn move_to(
             return Err(Error::Validation("duplicate Item ULID in move".into()));
         }
     }
-    for list in list::manifests(&target)? {
-        if from.space_id == to.space_id && list.manifest.id == from.list_id {
-            continue;
-        }
-        for item in list::documents(&target, &list)? {
-            if seen.contains(&item.id) {
-                return Err(Error::Conflict {
-                    items: vec![item.id],
-                });
-            }
-        }
+    let skip = (from.space_id == to.space_id).then_some(from.list_id);
+    reject_target_collisions(&target, skip, &seen)?;
+    let mut items = vec![];
+    for id in ids {
+        let item = crud::read_item(&source, &source_list, *id)?;
+        reject_secret_crossings(
+            &item,
+            &source_list,
+            &target_list,
+            from.space_id != to.space_id,
+        )?;
+        items.push(item);
     }
     let mut copied = vec![];
     let mut deleted = vec![];
-    for id in ids {
-        let item = crud::read_item(&source, &source_list, *id)?;
+    for (id, item) in ids.iter().zip(items) {
         let bytes = item.to_markdown(&source_list.manifest)?;
         let item = ItemDocument::parse(&bytes, &target_list.manifest)?;
         let bytes = item.to_markdown(&target_list.manifest)?.into_bytes();

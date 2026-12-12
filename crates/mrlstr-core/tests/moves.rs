@@ -398,3 +398,149 @@ fn moves_preserve_ulids_and_share_one_batch() -> TestResult {
     assert_eq!(item::all(&a, second, &actor, &grants[0])?.len(), 0);
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture covers every secrecy and Space boundary of a move"
+)]
+fn moves_keep_secret_values_inside_their_space_and_secrecy() -> TestResult {
+    use mrlstr_core::{CommitRequest, Field, FieldType, FieldValue, FileChange, Op, Writer};
+    let dir = tempfile::tempdir()?;
+    let mut profile = profile::create(
+        dir.path(),
+        Author {
+            name: "Alex".into(),
+            email: "alex@laptop".into(),
+        },
+    )?;
+    let actor = Actor::human(profile.manifest());
+    let input = |name: &str| SpaceInput {
+        name: name.into(),
+        icon: String::new(),
+        color: String::new(),
+        confirm_deletes: true,
+    };
+    let a = space::create(&mut profile, input("A"), &actor)?.value;
+    let b = space::create(&mut profile, input("B"), &actor)?.value;
+    let a_id = a.id().ok_or("space id")?;
+    let b_id = b.id().ok_or("space id")?;
+    let grants = [
+        Grant::implicit_human(a_id, actor.identity())?,
+        Grant::implicit_human(b_id, actor.identity())?,
+    ];
+    let make = |space: &Space, grant: &Grant, name: &str, secret: bool| {
+        list::create(
+            space,
+            ListInput {
+                name: name.into(),
+                kind: Kind::Checklist,
+                fields: vec![Field {
+                    key: "note".into(),
+                    name: "Note".into(),
+                    field_type: FieldType::Text,
+                    options: None,
+                    sort: None,
+                    secret,
+                }],
+                commit_template: None,
+            },
+            &actor,
+            grant,
+        )
+        .map(|created| created.value.manifest.id)
+    };
+    let a_plain = make(&a, &grants[0], "Plain", false)?;
+    let a_vault = make(&a, &grants[0], "Vault", true)?;
+    let a_vault2 = make(&a, &grants[0], "Vault 2", true)?;
+    let b_plain = make(&b, &grants[1], "Plain", false)?;
+    let b_vault = make(&b, &grants[1], "Vault", true)?;
+    let lookalike = item::add(
+        &a,
+        a_plain,
+        vec![ItemInput {
+            title: "Lookalike".into(),
+            fields: std::collections::BTreeMap::from([(
+                "note".into(),
+                FieldValue::Text("age:hello".into()),
+            )]),
+            ..ItemInput::default()
+        }],
+        &actor,
+        &grants[0],
+    )?
+    .value[0]
+        .id;
+    let empty = item::add(
+        &a,
+        a_vault,
+        vec![ItemInput {
+            title: "Empty".into(),
+            ..ItemInput::default()
+        }],
+        &actor,
+        &grants[0],
+    )?
+    .value[0]
+        .id;
+    let secret: ulid::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FC1".parse()?;
+    Writer::new(&a).commit(
+        &actor,
+        &grants[0],
+        &CommitRequest::new(
+            Op::AddItems,
+            "add_items: secret fixture",
+            vec![FileChange::Write {
+                path: format!("lists/vault/items/{secret}.md"),
+                bytes: format!(
+                    "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"{secret}\"\nnote: \"age:cipher\"\nsort: \"a5\"\ntitle: \"Secret\"\n---\n"
+                )
+                .into_bytes(),
+            }],
+        ),
+    )?;
+    let at = |space_id, list_id| ListRef { space_id, list_id };
+    let across = "cannot move secret values across Spaces until re-encryption exists";
+    let boundary = "cannot move a value between secret and non-secret Fields";
+    for (id, from, to, message) in [
+        (secret, at(a_id, a_vault), at(b_id, b_vault), across),
+        (secret, at(a_id, a_vault), at(b_id, b_plain), across),
+        (secret, at(a_id, a_vault), at(a_id, a_plain), boundary),
+        (lookalike, at(a_id, a_plain), at(a_id, a_vault), boundary),
+        (lookalike, at(a_id, a_plain), at(b_id, b_vault), boundary),
+    ] {
+        let heads = (head(&a)?, head(&b)?);
+        let result = item::move_to(&profile, from, to, &[id], &actor, &grants);
+        assert!(
+            matches!(&result, Err(Error::Validation(found)) if found == message),
+            "{result:?}"
+        );
+        assert_eq!((head(&a)?, head(&b)?), heads, "no Commit in either Space");
+    }
+
+    let same = item::move_to(
+        &profile,
+        at(a_id, a_vault),
+        at(a_id, a_vault2),
+        &[secret],
+        &actor,
+        &grants,
+    )?;
+    assert!(!same.partial);
+    assert_eq!(
+        item::get(&a, a_vault2, secret, &actor, &grants[0])?.fields["note"],
+        FieldValue::SecretEnvelope("age:cipher".into()),
+        "a same-Space move between secret Fields keeps the envelope"
+    );
+    let absent = item::move_to(
+        &profile,
+        at(a_id, a_vault),
+        at(b_id, b_plain),
+        &[empty],
+        &actor,
+        &grants,
+    )?;
+    assert!(!absent.partial, "an absent value crosses any boundary");
+    assert_eq!(item::get(&b, b_plain, empty, &actor, &grants[1])?.id, empty);
+    Ok(())
+}

@@ -103,7 +103,7 @@ fn crud_space_list_field_item() -> TestResult {
         ..field
     };
     assert!(
-        matches!(list::update_schema(&fixture.space, list_id, ListSchema { name: None, fields: vec![secret], commit_template: None }, &actor, &grant), Err(Error::Validation(message)) if message == "cannot mark a field secret until encryption exists")
+        matches!(list::update_schema(&fixture.space, list_id, ListSchema { name: None, fields: vec![secret], commit_template: None }, &actor, &grant), Err(Error::Validation(message)) if message == "cannot change Field secrecy until encryption exists")
     );
     let agent_grant = common::agent_grant(mrlstr_core::GrantLevel::Write);
     assert!(matches!(
@@ -474,9 +474,13 @@ fn profile_create_open_and_space_creation() -> TestResult {
     let reopened = profile::open(&path, &actor)?;
     assert_eq!(reopened.manifest().spaces.len(), 1);
     assert!(!path.join(".git").exists());
+    let mut names = std::fs::read_dir(&path)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
     assert_eq!(
-        std::fs::read_dir(&path)?.count(),
-        2,
+        names,
+        ["home", "mrlstr.toml", "mrlstr.toml.lock"],
         "atomic temporary file removed"
     );
     Ok(())
@@ -493,8 +497,13 @@ fn failed_profile_registration_reports_the_published_orphan_space() -> TestResul
         },
     )?;
     let actor = Actor::human(profile.manifest());
-    std::fs::remove_file(dir.path().join("mrlstr.toml"))?;
-    std::fs::create_dir(dir.path().join("mrlstr.toml"))?;
+    // A registered Space path that became a link out of the Profile after it
+    // was opened: the reread manifest can no longer be saved.
+    let outside = tempfile::tempdir()?;
+    let manifest = dir.path().join("mrlstr.toml");
+    let link = "\n[[spaces]]\nname = \"Link\"\npath = \"link\"\nslug = \"link\"\n";
+    std::fs::write(&manifest, std::fs::read_to_string(&manifest)? + link)?;
+    common::link_dir(outside.path(), &dir.path().join("link"))?;
     let result = space::create(
         &mut profile,
         SpaceInput {
@@ -514,10 +523,12 @@ fn failed_profile_registration_reports_the_published_orphan_space() -> TestResul
         repo.head()?.peel_to_commit()?.id().to_string(),
         oid.as_str()
     );
+    let saved = mrlstr_core::ProfileManifest::parse(&std::fs::read_to_string(&manifest)?)?;
+    assert_eq!(saved.spaces.len(), 1, "the reference is not added");
     assert_eq!(
         std::fs::read_dir(dir.path())?.count(),
-        2,
-        "failed atomic save cleans temporary file"
+        4,
+        "manifest, lock, link, and orphan only"
     );
     Ok(())
 }
@@ -808,5 +819,185 @@ fn done_patches_set_and_clear_completion() -> TestResult {
         item::get(&fixture.space, list_id, id, &actor, &grant)?.done,
         None
     );
+    fixture.assert_clean()
+}
+
+fn author() -> Author {
+    Author {
+        name: "Alex".into(),
+        email: "alex@laptop".into(),
+    }
+}
+
+fn space_input(name: &str) -> SpaceInput {
+    SpaceInput {
+        name: name.into(),
+        icon: String::new(),
+        color: String::new(),
+        confirm_deletes: true,
+    }
+}
+
+fn registered_slugs(path: &std::path::Path, actor: &Actor) -> TestResult<Vec<String>> {
+    Ok(profile::open(path, actor)?
+        .manifest()
+        .spaces
+        .iter()
+        .map(|space| space.slug.clone())
+        .collect())
+}
+
+#[test]
+fn concurrent_space_creation_keeps_both_references() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut first = profile::create(dir.path(), author())?;
+    let actor = Actor::human(first.manifest());
+    let mut second = profile::open(dir.path(), &actor)?;
+    space::create(&mut first, space_input("Home"), &actor)?;
+    space::create(&mut second, space_input("Work"), &actor)?;
+    assert_eq!(registered_slugs(dir.path(), &actor)?, ["home", "work"]);
+    assert_eq!(
+        second.manifest().spaces.len(),
+        2,
+        "the handle caches the manifest it wrote"
+    );
+    Ok(())
+}
+
+#[test]
+fn parallel_space_creation_assigns_distinct_slugs() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let profile = profile::create(dir.path(), author())?;
+    let actor = Actor::human(profile.manifest());
+    let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut handle =
+                        profile::open(dir.path(), &actor).map_err(|error| error.to_string())?;
+                    space::create(&mut handle, space_input("Same"), &actor)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>(String::new())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| "thread panicked".to_owned())
+                    .and_then(|result| result)
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    let mut slugs = registered_slugs(dir.path(), &actor)?;
+    slugs.sort();
+    assert_eq!(slugs, ["same", "same-2", "same-3", "same-4"]);
+    Ok(())
+}
+
+#[test]
+fn field_secrecy_flips_require_no_existing_values() -> TestResult {
+    use mrlstr_core::{
+        Field, FieldType, FieldValue, ItemInput, ItemPatch, Kind, ListInput, ListSchema, Op, item,
+        list,
+    };
+    use std::collections::BTreeMap;
+    let fixture = common::Fixture::initialized()?;
+    let actor = common::human();
+    let grant = common::human_grant();
+    let field = |secret| Field {
+        key: "note".into(),
+        name: "Note".into(),
+        field_type: FieldType::Text,
+        options: None,
+        sort: None,
+        secret,
+    };
+    let list_id = list::create(
+        &fixture.space,
+        ListInput {
+            name: "Notes".into(),
+            kind: Kind::Checklist,
+            fields: vec![field(false)],
+            commit_template: None,
+        },
+        &actor,
+        &grant,
+    )?
+    .value
+    .manifest
+    .id;
+    let plain = item::add(
+        &fixture.space,
+        list_id,
+        vec![ItemInput {
+            title: "Lookalike".into(),
+            fields: BTreeMap::from([("note".into(), FieldValue::Text("age:hello".into()))]),
+            ..ItemInput::default()
+        }],
+        &actor,
+        &grant,
+    )?
+    .value[0]
+        .id;
+    let flip = |secret| {
+        list::update_schema(
+            &fixture.space,
+            list_id,
+            ListSchema {
+                name: None,
+                fields: vec![field(secret)],
+                commit_template: None,
+            },
+            &actor,
+            &grant,
+        )
+    };
+    let rejected = |result: Result<mrlstr_core::WriteResult<mrlstr_core::List>, Error>| matches!(result, Err(Error::Validation(ref message)) if message == "cannot change Field secrecy until encryption exists");
+
+    let before = fixture.head()?;
+    assert!(rejected(flip(true)), "nonsecret to secret with a value");
+    assert_eq!(fixture.head()?, before);
+    item::update(
+        &fixture.space,
+        list_id,
+        vec![ItemPatch {
+            fields: BTreeMap::from([("note".into(), None)]),
+            ..ItemPatch::new(plain)
+        }],
+        &actor,
+        &grant,
+    )?;
+    flip(true)?;
+
+    let secret = "01ARZ3NDEKTSV4RRFFQ69G5FC0";
+    fixture.writer().commit(
+        &actor,
+        &grant,
+        &common::request(
+            Op::AddItems,
+            vec![common::write(
+                &format!("lists/notes/items/{secret}.md"),
+                format!(
+                    "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"{secret}\"\nnote: \"age:cipher\"\nsort: \"a5\"\ntitle: \"Secret\"\n---\n"
+                ),
+            )],
+        ),
+    )?;
+    let secret = secret.parse()?;
+    let before = fixture.head()?;
+    assert!(rejected(flip(false)), "secret to nonsecret with a value");
+    assert_eq!(fixture.head()?, before);
+    assert_eq!(
+        item::get(&fixture.space, list_id, secret, &actor, &grant)?.fields["note"],
+        FieldValue::SecretEnvelope("age:cipher".into())
+    );
+    item::delete(&fixture.space, list_id, &[secret], &actor, &grant)?;
+    flip(false)?;
     fixture.assert_clean()
 }

@@ -167,8 +167,9 @@ pub fn create(
 /// # Errors
 /// Returns [`Error::Permission`] with an empty path if the Grant is not bound to
 /// this Space and Actor, [`Error::NotFound`] for an unknown List, and
-/// [`Error::Validation`] for an invalid schema, a newly secret Field, or an
-/// Item value incompatible with the new Field types.
+/// [`Error::Validation`] for an invalid schema, a secrecy change of a Field
+/// that any Item has a value for (in either direction), or an Item value
+/// incompatible with the new Field types.
 /// Also returns any [`crate::Writer::commit`] error, including
 /// [`Error::Permission`] for a denied path of the actual diff and
 /// [`Error::Published`] after publication.
@@ -189,19 +190,18 @@ pub fn update_schema(
         .commit_template
         .map(|template| CommitTemplate { template });
     next.manifest.validate()?;
-    for field in &next.manifest.fields {
-        if field.secret
-            && old
-                .manifest
+    let flipped: Vec<&str> = next
+        .manifest
+        .fields
+        .iter()
+        .filter(|field| {
+            old.manifest
                 .fields
                 .iter()
-                .any(|old| old.key == field.key && !old.secret)
-        {
-            return Err(Error::Validation(
-                "cannot mark a field secret until encryption exists".into(),
-            ));
-        }
-    }
+                .any(|old| old.key == field.key && old.secret != field.secret)
+        })
+        .map(|field| field.key.as_str())
+        .collect();
     let affects_items = old.manifest.fields.iter().any(|field| {
         next.manifest
             .fields
@@ -209,9 +209,24 @@ pub fn update_schema(
             .find(|next| next.key == field.key)
             .is_none_or(|next| next.field_type != field.field_type || next.secret != field.secret)
     });
+    let items = if affects_items {
+        documents(space, &old)?
+    } else {
+        vec![]
+    };
+    // Reparsing would accept plaintext that looks like an envelope as secret,
+    // or expose an envelope as ordinary text; neither is a real conversion.
+    if items
+        .iter()
+        .any(|item| flipped.iter().any(|key| item.fields.contains_key(*key)))
+    {
+        return Err(Error::Validation(
+            "cannot change Field secrecy until encryption exists".into(),
+        ));
+    }
     let mut changes = vec![crud::write(next.manifest_path(), next.manifest.to_toml()?)];
     if affects_items {
-        for mut item in documents(space, &old)? {
+        for mut item in items {
             item.fields
                 .retain(|key, _| next.manifest.fields.iter().any(|field| &field.key == key));
             let bytes = item.to_markdown(&old.manifest)?;

@@ -39,12 +39,14 @@ pub struct SpaceSummary {
 /// Create a human-owned Space, publishing its root Commit before its Profile reference.
 ///
 /// Failure can leave an orphan directory, but never a dangling Profile reference.
+/// The whole operation holds the Profile lock, so concurrent creates through
+/// any handle choose distinct slugs and keep every reference.
 ///
 /// # Errors
 /// Returns [`Error::Permission`] for an Agent before any directory is
-/// created; filesystem or repository errors if the Space cannot be reserved
-/// or initialized; any [`crate::Writer::commit`] error for the root Commit;
-/// and [`Error::Published`] when the root Commit is live but the Profile
+/// created; filesystem or repository errors if the Profile cannot be locked
+/// or reread, or the Space cannot be reserved or initialized; any
+/// [`crate::Writer::commit`] error for the root Commit; and [`Error::Published`] when the root Commit is live but the Profile
 /// manifest could not be saved.
 pub fn create(
     profile: &mut crate::profile::Profile,
@@ -53,10 +55,11 @@ pub fn create(
 ) -> Result<crate::WriteResult<Space>, Error> {
     let id = ulid::Ulid::generate();
     let grant = crate::Grant::implicit_human(id, actor.identity())?;
-    let mut next = profile.manifest().clone();
+    let lock = profile.lock()?;
+    let current = profile.current(&lock)?;
     // A failed create can leave an unregistered directory; case-insensitive
     // filesystems alias names that differ only by case.
-    let mut used: Vec<String> = next
+    let mut used: Vec<String> = current
         .spaces
         .iter()
         .map(|space| space.slug.to_ascii_lowercase())
@@ -94,16 +97,21 @@ pub fn create(
     );
     let result = crate::Writer::new(&space).commit(actor, &grant, &request)?;
     let oid = crate::crud::single_commit(&result)?;
-    next.spaces.push(crate::SpaceReference {
+    let reference = crate::SpaceReference {
         name: manifest.name,
         slug: slug.clone(),
         path: slug.into(),
-    });
-    profile.save(next).map_err(|source| Error::Published {
-        oid,
-        batch: result.batch,
-        source: Box::new(source),
-    })?;
+    };
+    profile
+        .update_locked(&lock, |next| {
+            next.spaces.push(reference);
+            Ok(())
+        })
+        .map_err(|source| Error::Published {
+            oid,
+            batch: result.batch,
+            source: Box::new(source),
+        })?;
     Ok(crate::WriteResult {
         value: space,
         batch: result.batch,
