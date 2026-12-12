@@ -420,11 +420,11 @@ pub fn move_to(
     };
     let source_grant = find_grant(from.space_id)?;
     let target_grant = find_grant(to.space_id)?;
-    let source = space::open(profile, from.space_id, actor, Some(source_grant))?;
-    let target = space::open(profile, to.space_id, actor, Some(target_grant))?;
-    source.ensure_writable()?;
-    target.ensure_writable()?;
-    let guards = MoveGuards::acquire((&source, source_grant), (&target, target_grant), actor)?;
+    let LockedMove {
+        source,
+        target,
+        guards,
+    } = LockedMove::acquire(profile, (source_grant, target_grant), actor)?;
     let source_list = list::resolve(&source, from.list_id, actor, source_grant)?;
     let target_list = list::resolve(&target, to.list_id, actor, target_grant)?;
     let mut seen = HashSet::new();
@@ -514,46 +514,63 @@ struct MoveGuards {
     target: Option<crud::WriteGuard>,
 }
 
-impl MoveGuards {
-    /// Lock in Space ULID order, the same order `undo_batch` uses, so two
-    /// moves in opposite directions cannot each hold one lock and wait for
-    /// the other.
+/// The opened source and target Spaces of a move and the locks it holds.
+struct LockedMove {
+    source: Space,
+    target: Space,
+    guards: MoveGuards,
+}
+
+impl LockedMove {
+    /// Locate both Spaces from `_space.toml` alone, lock them in Space ULID
+    /// order (the order `undo_batch` uses, so moves in opposite directions
+    /// cannot each hold one lock and wait for the other), and only then open
+    /// them, because opening scans List manifests that a locked writer may be
+    /// replacing.
     fn acquire(
-        (source_space, source_grant): (&Space, &Grant),
-        (target_space, target_grant): (&Space, &Grant),
+        profile: &Profile,
+        (source_grant, target_grant): (&Grant, &Grant),
         actor: &Actor,
     ) -> Result<Self, Error> {
         let source_id = source_grant.space_id();
         let target_id = target_grant.space_id();
-        if source_id == target_id {
-            return Ok(Self {
-                source: crud::WriteGuard::acquire(source_space, actor, source_grant)?,
-                target: None,
-            });
-        }
-        if source_id < target_id {
-            let source = crud::WriteGuard::acquire(source_space, actor, source_grant)?;
-            let target = crud::WriteGuard::acquire(target_space, actor, target_grant)?;
-            Ok(Self {
-                source,
-                target: Some(target),
-            })
-        } else {
-            let target = crud::WriteGuard::acquire(target_space, actor, target_grant)?;
-            let source = crud::WriteGuard::acquire(source_space, actor, source_grant)?;
-            Ok(Self {
-                source,
-                target: Some(target),
-            })
-        }
+        let source_root = space::locate(profile, source_id, actor, Some(source_grant))?;
+        let target_root = space::locate(profile, target_id, actor, Some(target_grant))?;
+        let (source_lock, target_lock) = match source_id.cmp(&target_id) {
+            std::cmp::Ordering::Equal => (space::lock_root(&source_root)?, None),
+            std::cmp::Ordering::Less => {
+                let source = space::lock_root(&source_root)?;
+                (source, Some(space::lock_root(&target_root)?))
+            }
+            std::cmp::Ordering::Greater => {
+                let target = space::lock_root(&target_root)?;
+                (space::lock_root(&source_root)?, Some(target))
+            }
+        };
+        let source = Space::open(&source_root)?;
+        let target = Space::open(&target_root)?;
+        source.ensure_writable()?;
+        target.ensure_writable()?;
+        let guards = MoveGuards {
+            source: crud::WriteGuard::with_lock(&source, actor, source_grant, source_lock)?,
+            target: target_lock
+                .map(|lock| crud::WriteGuard::with_lock(&target, actor, target_grant, lock))
+                .transpose()?,
+        };
+        Ok(Self {
+            source,
+            target,
+            guards,
+        })
     }
+}
 
+impl MoveGuards {
     /// The guard for the target Space, which is the source's for a same-Space move.
     fn target(&self) -> &crud::WriteGuard {
         self.target.as_ref().unwrap_or(&self.source)
     }
 }
-
 fn publish_move(
     target: &Writer<'_>,
     source: &Writer<'_>,

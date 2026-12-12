@@ -10,13 +10,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
+/// Require the Grant to be bound to this Space and Actor, reading nothing.
+pub(crate) fn bind(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
     if space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
         return Err(Error::Permission {
             path: String::new(),
             level: RuleLevel::None,
         });
     }
+    Ok(())
+}
+
+/// [`bind`], then require `_space.toml` to still carry the Space id.
+pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
+    bind(space, actor, grant)?;
     let manifest = crate::SpaceManifest::parse(&read(space.root(), "_space.toml")?)?;
     if space.id() != Some(manifest.id) {
         return Err(Error::Validation(
@@ -141,13 +148,25 @@ pub(crate) struct WriteGuard {
 }
 
 impl WriteGuard {
-    /// Authorize, take the Space write lock, then read HEAD under it.
+    /// Check the Grant binding, take the Space write lock, then validate
+    /// `_space.toml` and read HEAD under it.
     ///
-    /// Authorization comes first so an unbound Grant never waits for, or
-    /// creates, the lock file.
+    /// The binding check reads nothing, so an unbound Grant never waits for,
+    /// or creates, the lock file; the manifest is read only under the lock,
+    /// because a locked writer may be replacing it.
     pub(crate) fn acquire(space: &Space, actor: &Actor, grant: &Grant) -> Result<Self, Error> {
+        bind(space, actor, grant)?;
+        Self::with_lock(space, actor, grant, space.lock_writes()?)
+    }
+
+    /// Complete a guard from a lock already held on `space`.
+    pub(crate) fn with_lock(
+        space: &Space,
+        actor: &Actor,
+        grant: &Grant,
+        lock: SpaceWriteLock,
+    ) -> Result<Self, Error> {
         authorize(space, actor, grant)?;
-        let lock = space.lock_writes()?;
         let repository = crate::commit::open_repository(space)?;
         let head = match repository.head() {
             Ok(head) => Some(Oid::from_git(head.peel_to_commit()?.id())?),
@@ -162,8 +181,7 @@ impl WriteGuard {
         let writer = Writer::new(space);
         match &self.head {
             Some(head) => writer.with_expected_head(head.clone()),
-            // An unborn branch is still checked by the Writer's compare-and-swap.
-            None => writer,
+            None => writer.with_expected_unborn(),
         }
     }
 }

@@ -17,7 +17,8 @@
 //! - (a2) Input preflight: a Grant for another Space or another Actor returns
 //!   [`Error::Permission`] with an empty path; an invalid subject or Actor
 //!   signature returns [`Error::Validation`]; a detached HEAD is rejected;
-//!   a HEAD other than the one set by [`Writer::with_expected_head`] returns
+//!   a HEAD other than the one set by [`Writer::with_expected_head`], or any
+//!   Commit after [`Writer::with_expected_unborn`], returns
 //!   [`Error::HeadMoved`].
 //!   Each [`FileChange`] may carry at most 1 MiB ([`MAX_CHANGE_BYTES`]) and a
 //!   request at most 16 MiB ([`MAX_REQUEST_BYTES`]), so a denied or faulty
@@ -473,7 +474,14 @@ pub struct Writer<'a> {
     space: &'a Space,
     clock: Clock,
     before_publish: Option<&'a dyn Fn()>,
-    expected_head: Option<Oid>,
+    expected_head: Option<ExpectedHead>,
+}
+
+/// The branch state a pinned Writer requires when it prepares.
+#[derive(Debug, Clone)]
+enum ExpectedHead {
+    Unborn,
+    At(Oid),
 }
 
 impl fmt::Debug for Writer<'_> {
@@ -511,7 +519,16 @@ impl<'a> Writer<'a> {
     /// that Commit rather than from whatever HEAD is when the Writer runs.
     #[must_use]
     pub fn with_expected_head(mut self, head: Oid) -> Self {
-        self.expected_head = Some(head);
+        self.expected_head = Some(ExpectedHead::At(head));
+        self
+    }
+
+    /// Require HEAD's branch to be unborn when the request is prepared, else
+    /// [`Error::HeadMoved`]; the counterpart of [`Self::with_expected_head`]
+    /// for changes derived from a Space with no Commits.
+    #[must_use]
+    pub fn with_expected_unborn(mut self) -> Self {
+        self.expected_head = Some(ExpectedHead::Unborn);
         self
     }
 
@@ -574,9 +591,13 @@ impl<'a> Writer<'a> {
         };
         if let Some(expected) = &self.expected_head {
             let actual = parent.map(Oid::from_git).transpose()?;
-            if actual.as_ref() != Some(expected) {
+            let expected = match expected {
+                ExpectedHead::Unborn => None,
+                ExpectedHead::At(head) => Some(head),
+            };
+            if actual.as_ref() != expected {
                 return Err(Error::HeadMoved {
-                    expected: Some(expected.clone()),
+                    expected: expected.cloned(),
                     actual,
                 });
             }

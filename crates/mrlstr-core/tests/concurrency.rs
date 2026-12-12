@@ -357,3 +357,111 @@ fn writer_without_lock_still_cas_fails() -> TestResult {
     assert_eq!(fixture.commit_count()?, 2);
     fixture.assert_clean()
 }
+
+#[test]
+fn unborn_pin_rejects_an_external_initial_commit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo = mrlstr_core::repository::init(dir.path())?;
+    std::fs::write(dir.path().join("_space.toml"), common::SPACE_TOML)?;
+    let space = Space::open(dir.path())?;
+    // Another tool publishes the first Commit after core saw an unborn branch.
+    let mut index = repo.index()?;
+    index.add_path(std::path::Path::new("_space.toml"))?;
+    index.write()?;
+    let tree = repo.find_tree(index.write_tree()?)?;
+    let signature = git2::Signature::now("Other", "other@laptop")?;
+    repo.commit(Some("HEAD"), &signature, &signature, "external", &tree, &[])?;
+    let result = mrlstr_core::Writer::new(&space)
+        .with_expected_unborn()
+        .commit(
+            &human(),
+            &human_grant(),
+            &common::request(
+                Op::CreateList,
+                vec![common::write("lists/reading/_list.toml", common::LIST_TOML)],
+            ),
+        );
+    assert!(
+        matches!(
+            &result,
+            Err(Error::HeadMoved {
+                expected: None,
+                actual: Some(_)
+            })
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// Holds `space`'s write lock while `path` is replaced by `broken`, starts
+/// `write` on another thread, then restores the file and releases the lock.
+fn run_while_file_is_broken<T: Send>(
+    space: &Space,
+    path: &std::path::Path,
+    broken: &str,
+    write: impl FnOnce() -> T + Send,
+) -> TestResult<T> {
+    let original = std::fs::read(path)?;
+    let lock = space.lock_writes()?;
+    std::fs::write(path, broken)?;
+    thread::scope(|scope| {
+        let handle = scope.spawn(write);
+        // Give the writer time to reach the lock; if it is slower, it only
+        // sees the restored file and the test still holds.
+        thread::sleep(Duration::from_millis(300));
+        std::fs::write(path, &original)?;
+        drop(lock);
+        Ok(handle.join().expect("write does not panic"))
+    })
+}
+
+#[test]
+fn crud_reads_the_space_manifest_under_the_lock() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let result = run_while_file_is_broken(
+        &fixture.space,
+        &fixture.root().join("_space.toml"),
+        "",
+        || {
+            list::create(
+                &fixture.space,
+                list_input("Waits"),
+                &human(),
+                &human_grant(),
+            )
+        },
+    )?;
+    assert_eq!(result?.value.slug, "waits");
+    fixture.assert_clean()
+}
+
+#[test]
+fn moves_scan_lists_under_the_lock() -> TestResult {
+    let fixture = TwoSpaces::new()?;
+    let [first, second] = &fixture.spaces;
+    let id = item::add(
+        first,
+        fixture.lists[0].list_id,
+        vec![titled("A")],
+        &fixture.actor,
+        &fixture.grants[0],
+    )?
+    .value[0]
+        .id;
+    let manifest = second.root().join("lists/two/_list.toml");
+    let result = run_while_file_is_broken(second, &manifest, "", || {
+        item::move_to(
+            &fixture.profile,
+            fixture.lists[0],
+            fixture.lists[1],
+            &[id],
+            &fixture.actor,
+            &fixture.grants,
+        )
+    })?;
+    let result = result?;
+    assert!(!result.partial, "{result:?}");
+    assert!(result.copied.is_some() && result.deleted.is_some());
+    Ok(())
+}
