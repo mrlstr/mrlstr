@@ -54,6 +54,46 @@ impl SubjectContext {
             single_line(&self.list)
         ))
     }
+
+    fn placeholder(&self, name: &str) -> String {
+        match name {
+            "op" => self.op.as_str().to_owned(),
+            "count" => self.count.to_string(),
+            "kind" => self.list_kind.map_or_else(
+                || self.op.object().plural().to_owned(),
+                |kind| kind_name(kind).to_owned(),
+            ),
+            "list" => single_line(&self.list),
+            "title" if self.count == 1 => self.title.as_deref().map_or_default(single_line),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Render a Commit Template subject.
+///
+/// Placeholder values cannot inject line breaks: control and line-separator
+/// characters in `{list}` and `{title}` become spaces. `{title}` is empty when
+/// more than one Item changed.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for malformed braces, unknown placeholders,
+/// CR/LF/NUL in the template, or a blank rendered subject.
+pub fn render_subject(template: &str, context: &SubjectContext) -> Result<String, Error> {
+    manifest::validate_commit_template(template)?;
+    let mut output = String::new();
+    let mut remaining = template;
+    while let Some(start) = remaining.find('{') {
+        output.push_str(&remaining[..start]);
+        let tail = &remaining[start + 1..];
+        let end = tail
+            .find('}')
+            .ok_or_else(|| Error::Validation("unclosed Commit Template placeholder".into()))?;
+        output.push_str(&context.placeholder(&tail[..end]));
+        remaining = &tail[end + 1..];
+    }
+    output.push_str(remaining);
+    finish(&output)
 }
 
 /// Check that a subject is one nonblank, trimmed line without control characters.
@@ -93,4 +133,13 @@ fn single_line(value: &str) -> String {
             }
         })
         .collect()
+}
+
+const fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Checklist => "checklist",
+        Kind::Table => "table",
+        Kind::Kanban => "kanban",
+        Kind::Cards => "cards",
+    }
 }

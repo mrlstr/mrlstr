@@ -36,4 +36,4 @@ pub use manifest::{
 };
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
-pub use subject::SubjectContext;
+pub use subject::{SubjectContext, render_subject};
