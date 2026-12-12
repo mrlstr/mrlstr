@@ -975,29 +975,29 @@ fn field_secrecy_flips_require_no_existing_values() -> TestResult {
     )?;
     flip(true)?;
 
-    let secret = "01ARZ3NDEKTSV4RRFFQ69G5FC0";
+    let envelope_item = "01ARZ3NDEKTSV4RRFFQ69G5FC0";
     fixture.writer().commit(
         &actor,
         &grant,
         &common::request(
             Op::AddItems,
             vec![common::write(
-                &format!("lists/notes/items/{secret}.md"),
+                &format!("lists/notes/items/{envelope_item}.md"),
                 format!(
-                    "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"{secret}\"\nnote: \"age:cipher\"\nsort: \"a5\"\ntitle: \"Secret\"\n---\n"
+                    "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"{envelope_item}\"\nnote: \"age:cipher\"\nsort: \"a5\"\ntitle: \"Secret\"\n---\n"
                 ),
             )],
         ),
     )?;
-    let secret = secret.parse()?;
+    let envelope_item = envelope_item.parse()?;
     let before = fixture.head()?;
     assert!(rejected(flip(false)), "secret to nonsecret with a value");
     assert_eq!(fixture.head()?, before);
     assert_eq!(
-        item::get(&fixture.space, list_id, secret, &actor, &grant)?.fields["note"],
+        item::get(&fixture.space, list_id, envelope_item, &actor, &grant)?.fields["note"],
         FieldValue::SecretEnvelope("age:cipher".into())
     );
-    item::delete(&fixture.space, list_id, &[secret], &actor, &grant)?;
+    item::delete(&fixture.space, list_id, &[envelope_item], &actor, &grant)?;
     flip(false)?;
     fixture.assert_clean()
 }
