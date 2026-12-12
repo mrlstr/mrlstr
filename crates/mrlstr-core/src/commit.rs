@@ -2,13 +2,17 @@
 //! actual tree diff.
 //!
 //! [`Writer::commit`] runs these steps in order. Every step before (h) fails
-//! without touching HEAD, the Git index, or the worktree; objects written to the
-//! object database by (d) are unreachable and harmless.
+//! without touching HEAD, the Git index, or the worktree; every step before (d)
+//! also leaves the object database unchanged, and objects written by (d) for a
+//! request that later fails are unreachable.
 //!
 //! - (a) Format gate: a read-only Space returns [`Error::Format`].
-//! - (a2) Input preflight: a Grant for another Space returns
+//! - (a2) Input preflight: a Grant for another Space or another Actor returns
 //!   [`Error::Permission`] with an empty path; an invalid subject or Actor
 //!   signature returns [`Error::Validation`]; a detached HEAD is rejected.
+//!   Each [`FileChange`] may carry at most 1 MiB ([`MAX_CHANGE_BYTES`]) and a
+//!   request at most 16 MiB ([`MAX_REQUEST_BYTES`]), so a denied or faulty
+//!   caller cannot fill the object database.
 //! - (b) Dirty-worktree rule: tracked worktree and index must equal HEAD, no
 //!   operation (merge, rebase) may be in progress, and no untracked file may
 //!   exist under `lists/`, `context/`, or at `_space.toml`, else
@@ -20,6 +24,10 @@
 //!   `lists/<slug>/_list.toml`, `lists/<slug>/items/<ULID>.md`, or
 //!   `context/<key>.md`; no path may repeat; deleted and renamed sources must
 //!   exist in HEAD; no existing worktree component may be a symlink.
+//! - (c2) Permission pre-check: the Grant is checked against the changes the
+//!   request implies (a write of bytes identical to HEAD implies none), before
+//!   any object is written. Every path of the actual diff comes from this set,
+//!   so a denial here is one (g) would also make.
 //! - (d) Candidate tree: an in-memory SHA-256 index is loaded from the HEAD
 //!   tree, blobs are written from the prepared bytes, and the tree is written to
 //!   the object database. The repository's index file and worktree are not used,
@@ -27,7 +35,7 @@
 //! - (e) Actual diff: HEAD tree to candidate tree with rename detection.
 //! - (f) An empty diff returns [`Error::Validation`]; there are no empty Commits.
 //! - (g) Permission: the Grant is checked against the actual diff, never the
-//!   caller's claimed paths.
+//!   caller's claimed paths; this check is authoritative.
 //! - (h) Commit: author and committer are the Actor; the message is the subject,
 //!   one blank line, and the three trailers. HEAD's branch is updated only if it
 //!   still points at the parent read in (d) (libgit2 compares the tip).
@@ -66,6 +74,11 @@ const TRAILER_ACTOR: &str = "MrLstr-Actor";
 const TRAILER_BATCH: &str = "MrLstr-Batch";
 const TRAILER_OP: &str = "MrLstr-Op";
 const FILE_MODE: u32 = 0o100_644;
+
+/// Largest byte count one [`FileChange`] may carry: 1 MiB.
+pub const MAX_CHANGE_BYTES: usize = 1 << 20;
+/// Largest byte count one [`CommitRequest`] may carry in total: 16 MiB.
+pub const MAX_REQUEST_BYTES: usize = 16 << 20;
 
 /// The `MrLstr-Op` vocabulary of M1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -459,14 +472,15 @@ impl<'a> Writer<'a> {
     ) -> Result<WriteResult<Vec<PathChange>>, Error> {
         // (a) format gate
         self.space.ensure_writable()?;
-        // (a2) Grant scope
-        if self.space.id() != Some(grant.space_id) {
+        // (a2) Grant scope: this Space and this Actor only
+        if self.space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
             return Err(Error::Permission {
                 path: String::new(),
                 level: crate::RuleLevel::None,
             });
         }
         subject::validate_subject(&request.subject)?;
+        check_sizes(&request.changes)?;
         let signature = actor.signature(self.clock)?;
         let repository = open_repository(self.space)?;
         let head_commit = match repository.head() {
@@ -485,6 +499,9 @@ impl<'a> Writer<'a> {
 
         // (c) path validation
         validate_changes(root, head_tree.as_ref(), &request.changes)?;
+
+        // (c2) fail early, before any object is written
+        grant.check(&requested_changes(head_tree.as_ref(), &request.changes)?)?;
 
         // (d) candidate tree
         let candidate = candidate_tree(&repository, head_tree.as_ref(), &request.changes)?;
@@ -528,6 +545,67 @@ impl<'a> Writer<'a> {
             commits: vec![Oid::from_git(oid)?],
         })
     }
+}
+
+fn check_sizes(changes: &[FileChange]) -> Result<(), Error> {
+    let mut total = 0_usize;
+    for change in changes {
+        let bytes = match change {
+            FileChange::Write { bytes, .. } | FileChange::Rename { bytes, .. } => bytes.len(),
+            FileChange::Delete { .. } => 0,
+        };
+        if bytes > MAX_CHANGE_BYTES {
+            return Err(Error::Validation("file change exceeds 1 MiB".into()));
+        }
+        total += bytes;
+        if total > MAX_REQUEST_BYTES {
+            return Err(Error::Validation("commit request exceeds 16 MiB".into()));
+        }
+    }
+    Ok(())
+}
+
+/// The path changes a validated request implies relative to HEAD.
+fn requested_changes(
+    head: Option<&Tree<'_>>,
+    changes: &[FileChange],
+) -> Result<Vec<PathChange>, Error> {
+    let head_entry = |path: &str| head.and_then(|tree| tree.get_path(Path::new(path)).ok());
+    let mut implied = Vec::new();
+    for change in changes {
+        let (path, bytes, from) = match change {
+            FileChange::Write { path, bytes } => (path, bytes, None),
+            FileChange::Delete { path } => {
+                implied.push(PathChange {
+                    path: path.clone(),
+                    kind: ChangeKind::Deleted,
+                });
+                continue;
+            }
+            FileChange::Rename { from, to, bytes } => (to, bytes, Some(from)),
+        };
+        let existing = head_entry(path);
+        let kind = match (from, &existing) {
+            (Some(from), _) => ChangeKind::Renamed { from: from.clone() },
+            (None, Some(entry)) => {
+                let id = git2::Oid::hash_object_ext(
+                    git2::ObjectType::Blob,
+                    bytes,
+                    ObjectFormat::Sha256,
+                )?;
+                if entry.id() == id && u32::try_from(entry.filemode()) == Ok(FILE_MODE) {
+                    continue;
+                }
+                ChangeKind::Modified
+            }
+            (None, None) => ChangeKind::Added,
+        };
+        implied.push(PathChange {
+            path: path.clone(),
+            kind,
+        });
+    }
+    Ok(implied)
 }
 
 fn open_repository(space: &Space) -> Result<Repository, Error> {

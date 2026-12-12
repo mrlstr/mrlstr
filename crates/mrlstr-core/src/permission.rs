@@ -2,19 +2,34 @@
 //!
 //! ADR 0004: rules are gitignore-style globs over repository-relative `/`
 //! paths, the last matching rule wins, and an unmatched path gets
-//! [`RuleLevel::None`]. A pattern without an inner `/` matches the basename at
-//! any depth (so `_list.toml` hits `lists/<slug>/_list.toml`); a leading `/`
-//! anchors it; a trailing `/` matches everything below a directory. `*` never
-//! crosses `/` and `**` spans directories. Negation (`!`) is not supported and
-//! is rejected rather than silently ignored. Reveal is a boolean on the
+//! [`RuleLevel::None`]. As in gitignore, a rule that matches a directory
+//! covers everything below it: each rule is tried against the path and every
+//! ancestor directory (`lists`, `lists/reading`, `lists/reading/items` for
+//! `lists/reading/items/<ULID>.md`). A pattern without an inner `/` matches
+//! the basename of the path or of any ancestor (so `_list.toml` hits
+//! `lists/<slug>/_list.toml` and `reading` covers `lists/reading/`); a leading
+//! `/` anchors it; a trailing `/` matches directories only. `*` never crosses
+//! `/` and `**` spans directories.
+//!
+//! Gitignore has no braces or character classes and core supports no
+//! negation, so patterns containing `{`, `}`, `[`, `]`, or `!`, or starting
+//! with whitespace, are rejected when the [`Grant`] is built instead of being
+//! read in a way the author did not mean. Reveal is a boolean on the
 //! [`Grant`], never a rule level.
+//!
+//! A Grant is bound to one Space and one Actor, and its rules cannot change
+//! after construction. Only a human Actor can hold the implicit all-paths
+//! Grant.
 
 use std::fmt;
 
 use globset::{GlobBuilder, GlobMatcher};
 use ulid::Ulid;
 
-use crate::{Error, GrantLevel};
+use crate::{
+    Error, GrantLevel,
+    actor::{ActorId, ActorKind},
+};
 
 /// Access a pathspec rule gives to matching paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,38 +102,97 @@ impl PathRule {
     }
 }
 
-/// Permission for an Actor to access one Space repository.
+/// Permission for one Actor to access one Space repository.
+///
+/// Fields are private so rules cannot be changed after the patterns were
+/// validated or after the Grant was handed to a Writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
-    /// The only Space this Grant covers.
-    pub space_id: Ulid,
-    /// The Grant level substituted into the default `lists/**` rule.
-    pub level: GrantLevel,
-    /// Ordered rules; the last match wins.
-    pub rules: Vec<PathRule>,
-    /// Reserved Secret Field plaintext permission; never implied by a level.
-    pub reveal: bool,
+    space_id: Ulid,
+    actor: ActorId,
+    level: GrantLevel,
+    rules: Vec<PathRule>,
+    reveal: bool,
 }
 
 impl Grant {
-    /// The M1 human Actor's implicit all-paths Write Grant (`**` → Write).
-    pub fn implicit_human(space_id: Ulid) -> Self {
-        Self {
+    /// A Grant with explicit ordered rules.
+    ///
+    /// # Errors
+    /// Returns [`Error::Validation`] for an empty, negated, brace, character
+    /// class, or otherwise unsupported pattern.
+    pub fn new(
+        space_id: Ulid,
+        actor: ActorId,
+        level: GrantLevel,
+        rules: Vec<PathRule>,
+        reveal: bool,
+    ) -> Result<Self, Error> {
+        Compiled::new(&rules)?;
+        Ok(Self {
             space_id,
+            actor,
+            level,
+            rules,
+            reveal,
+        })
+    }
+
+    /// The M1 human Actor's implicit all-paths Write Grant (`**` → Write).
+    ///
+    /// # Errors
+    /// Returns [`Error::Permission`] with an empty path for an Agent: Agents
+    /// only ever hold explicit Grants.
+    pub fn implicit_human(space_id: Ulid, actor: ActorId) -> Result<Self, Error> {
+        if actor.kind != ActorKind::Human {
+            return Err(Error::Permission {
+                path: String::new(),
+                level: RuleLevel::None,
+            });
+        }
+        Ok(Self {
+            space_id,
+            actor,
             level: GrantLevel::Write,
             rules: vec![PathRule::new("**", RuleLevel::Write)],
             reveal: false,
-        }
+        })
     }
 
     /// A Grant with the ADR 0004 default rules, used for synthetic Agent Grants.
-    pub fn default_rules(space_id: Ulid, level: GrantLevel) -> Self {
+    pub fn default_rules(space_id: Ulid, actor: ActorId, level: GrantLevel) -> Self {
         Self {
             space_id,
+            actor,
             level,
             rules: PathRule::defaults(level),
             reveal: false,
         }
+    }
+
+    /// The only Space this Grant covers.
+    pub const fn space_id(&self) -> Ulid {
+        self.space_id
+    }
+
+    /// The only Actor that may present this Grant.
+    pub const fn actor(&self) -> ActorId {
+        self.actor
+    }
+
+    /// The Grant level substituted into the default `lists/**` rule.
+    pub const fn level(&self) -> GrantLevel {
+        self.level
+    }
+
+    /// Ordered rules; the last match wins.
+    pub fn rules(&self) -> &[PathRule] {
+        &self.rules
+    }
+
+    /// Reserved Secret Field plaintext permission; never implied by a level.
+    pub const fn reveal(&self) -> bool {
+        self.reveal
     }
 
     /// The level for one repository-relative path.
@@ -129,8 +203,8 @@ impl Grant {
         Ok(Compiled::new(&self.rules)?.level_for(path))
     }
 
-    /// Require Write on every path of an actual tree diff; renames check both
-    /// paths. Read and Propose never authorize a direct Commit.
+    /// Require Write on every path of a tree diff; renames check both paths.
+    /// Read and Propose never authorize a direct Commit.
     ///
     /// # Errors
     /// Returns [`Error::Permission`] naming the first denied path and the level
@@ -150,14 +224,6 @@ impl Grant {
         }
         Ok(())
     }
-}
-
-/// Free-function form of [`Grant::check`].
-///
-/// # Errors
-/// See [`Grant::check`].
-pub fn check(grant: &Grant, changes: &[PathChange]) -> Result<(), Error> {
-    grant.check(changes)
 }
 
 /// How a path changed between two trees.
@@ -196,8 +262,29 @@ impl PathChange {
     }
 }
 
+struct CompiledRule {
+    matcher: GlobMatcher,
+    basename: bool,
+    directory_only: bool,
+    level: RuleLevel,
+}
+
+impl CompiledRule {
+    fn matches(&self, candidate: &str, is_directory: bool) -> bool {
+        if self.directory_only && !is_directory {
+            return false;
+        }
+        let subject = if self.basename {
+            candidate.rsplit('/').next().unwrap_or(candidate)
+        } else {
+            candidate
+        };
+        self.matcher.is_match(subject)
+    }
+}
+
 struct Compiled {
-    rules: Vec<(GlobMatcher, bool, RuleLevel)>,
+    rules: Vec<CompiledRule>,
 }
 
 impl Compiled {
@@ -205,8 +292,8 @@ impl Compiled {
         let rules = rules
             .iter()
             .map(|rule| {
-                let (glob, basename) = gitignore_glob(&rule.pattern)?;
-                let matcher = GlobBuilder::new(&glob)
+                let pattern = GitignorePattern::parse(&rule.pattern)?;
+                let matcher = GlobBuilder::new(pattern.glob)
                     .literal_separator(true)
                     .backslash_escape(true)
                     .build()
@@ -217,41 +304,62 @@ impl Compiled {
                         ))
                     })?
                     .compile_matcher();
-                Ok((matcher, basename, rule.level))
+                Ok(CompiledRule {
+                    matcher,
+                    basename: pattern.basename,
+                    directory_only: pattern.directory_only,
+                    level: rule.level,
+                })
             })
             .collect::<Result<_, Error>>()?;
         Ok(Self { rules })
     }
 
     fn level_for(&self, path: &str) -> RuleLevel {
-        let basename = path.rsplit('/').next().unwrap_or(path);
+        // Ancestor directories first, then the path itself: a rule on a
+        // directory must govern everything below it or a narrower deny on a
+        // directory would fail open.
+        let candidates: Vec<(&str, bool)> = path
+            .match_indices('/')
+            .map(|(index, _)| (&path[..index], true))
+            .chain(std::iter::once((path, false)))
+            .collect();
         self.rules
             .iter()
             .rev()
-            .find(|(matcher, is_basename, _)| {
-                matcher.is_match(if *is_basename { basename } else { path })
+            .find(|rule| {
+                candidates
+                    .iter()
+                    .any(|(candidate, is_directory)| rule.matches(candidate, *is_directory))
             })
-            .map_or(RuleLevel::None, |(_, _, level)| *level)
+            .map_or(RuleLevel::None, |rule| rule.level)
     }
 }
 
-// Returns the globset pattern and whether it matches basenames only.
-fn gitignore_glob(pattern: &str) -> Result<(String, bool), Error> {
-    if pattern.is_empty() || pattern.starts_with('!') || pattern == "/" {
-        return Err(Error::Validation(format!(
-            "unsupported Grant pattern {pattern:?}"
-        )));
+struct GitignorePattern<'a> {
+    glob: &'a str,
+    basename: bool,
+    directory_only: bool,
+}
+
+impl<'a> GitignorePattern<'a> {
+    fn parse(pattern: &'a str) -> Result<Self, Error> {
+        let unsupported = || Error::Validation(format!("unsupported Grant pattern {pattern:?}"));
+        if pattern.starts_with(char::is_whitespace) || pattern.contains(['{', '}', '[', ']', '!']) {
+            return Err(unsupported());
+        }
+        let (body, directory_only) = pattern
+            .strip_suffix('/')
+            .map_or((pattern, false), |body| (body, true));
+        let anchored = body.starts_with('/');
+        let glob = body.trim_start_matches('/');
+        if glob.is_empty() {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            glob,
+            basename: !anchored && !glob.contains('/'),
+            directory_only,
+        })
     }
-    let (body, directory) = pattern
-        .strip_suffix('/')
-        .map_or((pattern, false), |body| (body, true));
-    let anchored = body.starts_with('/');
-    let body = body.trim_start_matches('/');
-    let has_slash = anchored || body.contains('/');
-    Ok(match (has_slash, directory) {
-        (false, false) => (body.to_owned(), true),
-        (false, true) => (format!("**/{body}/**"), false),
-        (true, false) => (body.to_owned(), false),
-        (true, true) => (format!("{body}/**"), false),
-    })
 }

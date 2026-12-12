@@ -3,16 +3,23 @@
 mod common;
 
 use common::{
-    Fixture, LIST_TOML, SPACE_TOML, TestResult, agent, human, item, item_path, request, space_id,
-    write,
+    Fixture, LIST_TOML, SPACE_TOML, TestResult, agent, agent_grant, human, human_grant, item,
+    item_path, request, space_id, write,
 };
 use mrlstr_core::{
     ChangeKind, Error, FileChange, Grant, GrantLevel, Op, PathChange, PathRule, RuleLevel,
 };
 use ulid::Ulid;
 
-fn agent_grant(level: GrantLevel) -> Grant {
-    Grant::default_rules(space_id(), level)
+/// The default Agent rules followed by `extra`.
+fn agent_grant_with(level: GrantLevel, extra: &[(&str, RuleLevel)]) -> Result<Grant, Error> {
+    let mut rules = PathRule::defaults(level);
+    rules.extend(
+        extra
+            .iter()
+            .map(|(pattern, level)| PathRule::new(*pattern, *level)),
+    );
+    Grant::new(space_id(), agent().identity(), level, rules, false)
 }
 
 fn denied(result: Result<impl std::fmt::Debug, Error>, path: &str, level: RuleLevel) {
@@ -127,7 +134,8 @@ fn pathspec_actual_tree_diff() -> TestResult {
 #[test]
 fn implicit_human_grant_allows_every_managed_path() -> TestResult {
     let fixture = Fixture::with_list()?;
-    let grant = Grant::implicit_human(space_id());
+    let grant = human_grant();
+    assert_eq!(grant.actor(), human().identity());
     assert_eq!(grant.level_for("_space.toml")?, RuleLevel::Write);
     assert_eq!(
         grant.level_for("lists/reading/_list.toml")?,
@@ -153,7 +161,7 @@ fn implicit_human_grant_allows_every_managed_path() -> TestResult {
 #[test]
 fn rename_checks_both_old_and_new_paths() -> TestResult {
     let fixture = Fixture::with_list()?;
-    let human_grant = Grant::implicit_human(space_id());
+    let human_grant = human_grant();
     fixture.writer().commit(
         &human(),
         &human_grant,
@@ -176,10 +184,8 @@ fn rename_checks_both_old_and_new_paths() -> TestResult {
             }],
         )
     };
-    let mut source_locked = agent_grant(GrantLevel::Write);
-    source_locked
-        .rules
-        .push(PathRule::new("lists/reading/**", RuleLevel::Read));
+    let source_locked =
+        agent_grant_with(GrantLevel::Write, &[("lists/reading/**", RuleLevel::Read)])?;
     denied(
         fixture.writer().commit(&agent(), &source_locked, &rename()),
         &item_path("reading"),
@@ -187,10 +193,8 @@ fn rename_checks_both_old_and_new_paths() -> TestResult {
     );
     assert_untouched(&fixture, &head, 3)?;
 
-    let mut target_locked = agent_grant(GrantLevel::Write);
-    target_locked
-        .rules
-        .push(PathRule::new("lists/archive/", RuleLevel::Propose));
+    let target_locked =
+        agent_grant_with(GrantLevel::Write, &[("lists/archive/", RuleLevel::Propose)])?;
     denied(
         fixture.writer().commit(&agent(), &target_locked, &rename()),
         &item_path("archive"),
@@ -277,7 +281,10 @@ fn unchanged_bytes_produce_no_delta_and_are_not_checked() -> TestResult {
 fn grant_for_another_space_is_denied() -> TestResult {
     let fixture = Fixture::with_list()?;
     let head = fixture.head()?;
-    let other = Grant::implicit_human(Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FB0")?);
+    let other = Grant::implicit_human(
+        Ulid::from_string("01ARZ3NDEKTSV4RRFFQ69G5FB0")?,
+        human().identity(),
+    )?;
     let result = fixture.writer().commit(
         &human(),
         &other,
@@ -308,13 +315,13 @@ fn rules_are_gitignore_style_and_last_match_wins() -> TestResult {
     );
     assert_eq!(grant.level_for("other/lists/x.md")?, RuleLevel::None);
 
-    let mut custom = Grant::default_rules(space_id(), GrantLevel::Read);
-    custom
-        .rules
-        .push(PathRule::new("lists/reading/items/*.md", RuleLevel::Write));
-    custom
-        .rules
-        .push(PathRule::new("/context/private.md", RuleLevel::None));
+    let custom = agent_grant_with(
+        GrantLevel::Read,
+        &[
+            ("lists/reading/items/*.md", RuleLevel::Write),
+            ("/context/private.md", RuleLevel::None),
+        ],
+    )?;
     assert_eq!(
         custom.level_for("lists/reading/items/x.md")?,
         RuleLevel::Write
@@ -328,25 +335,33 @@ fn rules_are_gitignore_style_and_last_match_wins() -> TestResult {
     assert_eq!(custom.level_for("context/private.md")?, RuleLevel::None);
     assert_eq!(custom.level_for("context/public.md")?, RuleLevel::Write);
 
-    let mut reordered = Grant::default_rules(space_id(), GrantLevel::Write);
-    reordered
-        .rules
-        .push(PathRule::new("lists/**", RuleLevel::Write));
+    let reordered = agent_grant_with(GrantLevel::Write, &[("lists/**", RuleLevel::Write)])?;
     assert_eq!(
         reordered.level_for("lists/reading/_list.toml")?,
         RuleLevel::Write,
         "last match wins"
     );
 
-    for pattern in ["!lists/**", "", "/", "lists/[a"] {
-        let mut bad = Grant::default_rules(space_id(), GrantLevel::Write);
-        bad.rules.push(PathRule::new(pattern, RuleLevel::Write));
+    for pattern in [
+        "!lists/**",
+        "",
+        "/",
+        "lists/[a",
+        "lists/[ab]/**",
+        "lists/{a,b}/**",
+        "lists/}",
+        " lists/**",
+        "\tlists/**",
+    ] {
         assert!(
-            matches!(bad.level_for("x"), Err(Error::Validation(_))),
+            matches!(
+                agent_grant_with(GrantLevel::Write, &[(pattern, RuleLevel::Write)]),
+                Err(Error::Validation(_))
+            ),
             "{pattern:?}"
         );
     }
-    assert!(!grant.reveal);
+    assert!(!grant.reveal());
     Ok(())
 }
 
@@ -358,7 +373,6 @@ fn check_requires_write_on_every_path() -> TestResult {
         kind: ChangeKind::Deleted,
     }];
     grant.check(&ok)?;
-    mrlstr_core::permission::check(&grant, &ok)?;
     let mixed = [
         PathChange {
             path: "context/a.md".into(),
@@ -373,4 +387,160 @@ fn check_requires_write_on_every_path() -> TestResult {
     ];
     denied(grant.check(&mixed), "_space.toml", RuleLevel::None);
     Ok(())
+}
+#[test]
+fn agents_cannot_hold_the_implicit_human_grant() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+    assert!(matches!(
+        Grant::implicit_human(space_id(), agent().identity()),
+        Err(Error::Permission { .. })
+    ));
+    // An Agent presenting the human's Grant is denied before anything else.
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &human_grant(),
+            &request(
+                Op::MigrateFormat,
+                vec![write("_space.toml", SPACE_TOML.replace("Home", "Away"))],
+            ),
+        ),
+        "",
+        RuleLevel::None,
+    );
+    assert_untouched(&fixture, &head, 2)
+}
+
+#[test]
+fn grant_for_another_actor_is_denied() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+    let other_agent: mrlstr_core::ActorId = "agent:01ARZ3NDEKTSV4RRFFQ69G5FB1".parse()?;
+    let foreign = Grant::default_rules(space_id(), other_agent, GrantLevel::Write);
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &foreign,
+            &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+        ),
+        "",
+        RuleLevel::None,
+    );
+    denied(
+        fixture.writer().commit(
+            &human(),
+            &agent_grant(GrantLevel::Write),
+            &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
+        ),
+        "",
+        RuleLevel::None,
+    );
+    assert_untouched(&fixture, &head, 2)
+}
+
+#[test]
+fn directory_rules_cover_everything_below() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+    let target = item_path("reading");
+    for (pattern, expected) in [
+        ("/lists/reading", RuleLevel::None),
+        ("reading", RuleLevel::None),
+        ("lists/reading/", RuleLevel::None),
+        ("items", RuleLevel::None),
+        ("lists/reading/items", RuleLevel::Read),
+    ] {
+        let grant = agent_grant_with(GrantLevel::Write, &[(pattern, expected)])?;
+        assert_eq!(grant.level_for(&target)?, expected, "{pattern}");
+        denied(
+            fixture.writer().commit(
+                &agent(),
+                &grant,
+                &request(Op::UpdateItems, vec![write(&target, item("Edited"))]),
+            ),
+            &target,
+            expected,
+        );
+        assert_untouched(&fixture, &head, 2)?;
+    }
+    let secret = agent_grant_with(GrantLevel::Write, &[("lists/secret*", RuleLevel::None)])?;
+    assert_eq!(
+        secret.level_for(&format!("lists/secret-a/items/{}.md", common::ITEM_ID))?,
+        RuleLevel::None
+    );
+    assert_eq!(secret.level_for(&target)?, RuleLevel::Write);
+    let file_only = agent_grant_with(GrantLevel::Write, &[("reading/", RuleLevel::None)])?;
+    assert_eq!(file_only.level_for(&target)?, RuleLevel::None);
+    assert_eq!(
+        file_only.level_for("context/reading.md")?,
+        RuleLevel::Write,
+        "a trailing slash matches directories only"
+    );
+    Ok(())
+}
+
+fn object_count(fixture: &Fixture) -> TestResult<usize> {
+    let repo = fixture.repo()?;
+    let odb = repo.odb()?;
+    let mut count = 0;
+    odb.foreach(|_| {
+        count += 1;
+        true
+    })?;
+    Ok(count)
+}
+
+#[test]
+fn denied_requests_write_no_objects() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+    let before = object_count(&fixture)?;
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &agent_grant(GrantLevel::Read),
+            &request(
+                Op::UpdateItems,
+                vec![
+                    write("context/notes.md", "fine on its own\n"),
+                    write(&item_path("reading"), item("Edited")),
+                ],
+            ),
+        ),
+        &item_path("reading"),
+        RuleLevel::Read,
+    );
+    assert_eq!(
+        object_count(&fixture)?,
+        before,
+        "no blob or tree was written"
+    );
+    let oversized = fixture.writer().commit(
+        &agent(),
+        &agent_grant(GrantLevel::Write),
+        &request(
+            Op::ContextSet,
+            vec![write(
+                "context/big.md",
+                vec![b'x'; mrlstr_core::commit::MAX_CHANGE_BYTES + 1],
+            )],
+        ),
+    );
+    assert!(
+        matches!(oversized, Err(Error::Validation(_))),
+        "{oversized:?}"
+    );
+    let chunk = vec![b'x'; mrlstr_core::commit::MAX_CHANGE_BYTES];
+    let too_many = (0..17)
+        .map(|index| write(&format!("context/part-{index}.md"), chunk.clone()))
+        .collect();
+    let total = fixture.writer().commit(
+        &agent(),
+        &agent_grant(GrantLevel::Write),
+        &request(Op::ContextSet, too_many),
+    );
+    assert!(matches!(total, Err(Error::Validation(_))), "{total:?}");
+    assert_eq!(object_count(&fixture)?, before);
+    assert_untouched(&fixture, &head, 2)
 }

@@ -6,8 +6,8 @@ mod common;
 use std::fs;
 
 use common::{
-    Fixture, LIST_TOML, SPACE_TOML, TestResult, agent, human, item, item_path, request, space_id,
-    write,
+    Fixture, LIST_TOML, SPACE_TOML, TestResult, agent, agent_grant, human, human_grant, item,
+    item_path, request, write,
 };
 use git2::{ObjectFormat, Oid as GitOid, Repository};
 use mrlstr_core::{
@@ -24,7 +24,7 @@ fn repo_init_sha256() -> TestResult {
     let space = Space::open(dir.path())?;
     let result = mrlstr_core::Writer::new(&space).commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &CommitRequest::new(
             Op::InitSpace,
             "init_space: 1 space in Home",
@@ -55,7 +55,7 @@ fn second_commit_has_one_parent_and_leaves_worktree_clean() -> TestResult {
     let first = fixture.head()?;
     fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "hello\n")]),
     )?;
     let repo = fixture.repo()?;
@@ -76,14 +76,14 @@ fn commit_actor_trailers() -> TestResult {
     let cases: [(Actor, Grant, &str, &str, String); 2] = [
         (
             human(),
-            Grant::implicit_human(space_id()),
+            human_grant(),
             "Alex",
             "alex@laptop",
             format!("human:{}", common::PROFILE_ID),
         ),
         (
             agent(),
-            Grant::default_rules(space_id(), GrantLevel::Write),
+            agent_grant(GrantLevel::Write),
             "Scout",
             "agent+01JF0000000000000000000AGT@mrlstr.local",
             format!("agent:{}", common::AGENT_ID),
@@ -171,7 +171,7 @@ fn oid_64_chars_end_to_end() -> TestResult {
     let fixture = Fixture::initialized()?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     )?;
     let oid = &result.commits[0];
@@ -200,15 +200,13 @@ fn empty_diff_is_rejected_without_a_commit() -> TestResult {
     let before = fixture.head()?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::InitSpace, vec![write("_space.toml", SPACE_TOML)]),
     );
     assert!(matches!(result, Err(Error::Validation(message)) if message == "no changes to commit"));
-    let none = fixture.writer().commit(
-        &human(),
-        &Grant::implicit_human(space_id()),
-        &request(Op::AddItems, vec![]),
-    );
+    let none = fixture
+        .writer()
+        .commit(&human(), &human_grant(), &request(Op::AddItems, vec![]));
     assert!(matches!(none, Err(Error::Validation(_))));
     assert_eq!(fixture.head()?, before);
     assert_eq!(fixture.commit_count()?, 1);
@@ -223,7 +221,7 @@ fn dirty_worktree_tracked_modification_is_rejected_before_staging() -> TestResul
     fs::write(&tracked, format!("{LIST_TOML}# external\n"))?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(result, Err(Error::DirtyWorktree)));
@@ -253,7 +251,7 @@ fn dirty_worktree_staged_change_is_rejected() -> TestResult {
     index.write()?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(result, Err(Error::DirtyWorktree)));
@@ -268,7 +266,7 @@ fn dirty_worktree_untracked_inside_managed_paths_is_rejected() -> TestResult {
     fs::write(&stray, "external\n")?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(result, Err(Error::DirtyWorktree)));
@@ -279,7 +277,7 @@ fn dirty_worktree_untracked_inside_managed_paths_is_rejected() -> TestResult {
     fs::write(fixture.root().join("context/other.md"), "external\n")?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(result, Err(Error::DirtyWorktree)));
@@ -294,7 +292,7 @@ fn ignored_files_inside_managed_paths_are_still_dirty() -> TestResult {
     fs::write(fixture.root().join("lists/reading/items/hidden.md"), "x\n")?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(result, Err(Error::DirtyWorktree)));
@@ -307,7 +305,7 @@ fn untracked_files_outside_managed_paths_are_allowed_and_kept() -> TestResult {
     fs::write(fixture.root().join("notes.txt"), "mine\n")?;
     fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     )?;
     let repo = fixture.repo()?;
@@ -323,7 +321,7 @@ fn untracked_files_outside_managed_paths_are_allowed_and_kept() -> TestResult {
 #[test]
 fn invalid_paths_are_rejected() -> TestResult {
     let fixture = Fixture::initialized()?;
-    let grant = Grant::implicit_human(space_id());
+    let grant = human_grant();
     for path in [
         "../escape.md",
         "lists/../_space.toml",
@@ -383,7 +381,7 @@ fn invalid_subjects_are_rejected() -> TestResult {
     for subject in ["", "  ", "two\nlines", "cr\rhere", "nul\0", " padded"] {
         let result = fixture.writer().commit(
             &human(),
-            &Grant::implicit_human(space_id()),
+            &human_grant(),
             &CommitRequest::new(
                 Op::ContextSet,
                 subject,
@@ -406,7 +404,7 @@ fn future_format_blocks_the_writer() -> TestResult {
     )?;
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]),
     );
     assert!(matches!(
@@ -423,7 +421,7 @@ fn future_format_blocks_the_writer() -> TestResult {
 #[test]
 fn delete_and_rename_update_worktree_and_index() -> TestResult {
     let fixture = Fixture::with_list()?;
-    let human_grant = Grant::implicit_human(space_id());
+    let human_grant = human_grant();
     fixture.writer().commit(
         &human(),
         &human_grant,
@@ -475,7 +473,7 @@ fn committed_bytes_ignore_worktree_line_ending_settings() -> TestResult {
     let bytes = b"line one\nline two\n".to_vec();
     let result = fixture.writer().commit(
         &human(),
-        &Grant::implicit_human(space_id()),
+        &human_grant(),
         &request(
             Op::ContextSet,
             vec![write("context/notes.md", bytes.clone())],

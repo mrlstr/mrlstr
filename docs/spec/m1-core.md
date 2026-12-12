@@ -317,12 +317,18 @@ An Actor is a human Profile identity or named Agent identity, never an auth
 token. Every public operation takes an Actor; reads require Read and writes
 are checked inside core, not in MCP or desktop.
 
-Per ADR 0004 a Grant is scoped to a Space repository and has ordered
-`(pathspec, level)` rules. Gitignore-style globs match repository-relative
-paths, last match wins, and unmatched paths are denied. The repository handle
+Per ADR 0004 a Grant is scoped to a Space repository and one Actor and has
+ordered `(pathspec, level)` rules. Gitignore-style globs match repository-relative
+paths and, as in gitignore, every ancestor directory of a path, so a rule on a
+directory governs everything below it; last match wins, and unmatched paths are
+denied. Brace, character-class, and negation patterns are rejected. The repository handle
 is the first boundary; checking every added, modified, and deleted path in the
 actual candidate tree diff is the second. Renames check both old and new paths.
 Do not trust caller-declared touched paths or allow traversal/symlink bypasses.
+Core also checks the paths a request implies before writing any object, so a
+denied request leaves the object database unchanged; the actual-diff check
+remains authoritative. One file change carries at most 1 MiB.
+One Commit request carries at most 16 MiB in total.
 
 Default rules in order:
 

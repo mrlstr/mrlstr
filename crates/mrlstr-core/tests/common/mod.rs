@@ -6,7 +6,7 @@ use std::{error::Error as StdError, fs, path::Path};
 
 use git2::Repository;
 use mrlstr_core::{
-    Actor, Batch, Clock, CommitRequest, FileChange, Grant, Op, Writer, space::Space,
+    Actor, Batch, Clock, CommitRequest, FileChange, Grant, GrantLevel, Op, Writer, space::Space,
 };
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -44,6 +44,16 @@ pub fn agent() -> Actor {
     }
 }
 
+/// The human Actor's implicit all-paths Write Grant in the fixture Space.
+pub fn human_grant() -> Grant {
+    Grant::implicit_human(space_id(), human().identity()).expect("human Actor")
+}
+
+/// A synthetic default-rules Grant for the fixture Agent.
+pub fn agent_grant(level: GrantLevel) -> Grant {
+    Grant::default_rules(space_id(), agent().identity(), level)
+}
+
 pub fn item(title: &str) -> Vec<u8> {
     format!(
         "---\ncreated: \"2026-12-11T09:00:00Z\"\nid: \"{ITEM_ID}\"\nsort: \"a0\"\ntitle: \"{title}\"\n---\n"
@@ -76,7 +86,7 @@ impl Fixture {
         let space = Space::open(dir.path())?;
         Writer::new(&space).with_clock(FIXED).commit(
             &human(),
-            &Grant::implicit_human(space_id()),
+            &human_grant(),
             &request(Op::InitSpace, vec![write("_space.toml", SPACE_TOML)])
                 .with_batch(Batch::new()),
         )?;
@@ -88,7 +98,7 @@ impl Fixture {
         let fixture = Self::initialized()?;
         fixture.writer().commit(
             &human(),
-            &Grant::implicit_human(space_id()),
+            &human_grant(),
             &request(
                 Op::CreateList,
                 vec![
