@@ -765,3 +765,73 @@ fn space_manifest_rewrite_keeps_id_and_format() -> TestResult {
     )?;
     fixture.assert_clean()
 }
+
+#[test]
+fn failed_worktree_update_reports_the_published_commit() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let batch = Batch::new();
+    // Git does not report an empty directory, so the request passes the
+    // dirty-worktree rule but the file cannot be written over it.
+    fs::create_dir_all(fixture.root().join("context").join("notes.md"))?;
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::ContextSet, vec![write("context/notes.md", "x\n")]).with_batch(batch),
+    );
+    let Err(Error::Published {
+        oid,
+        batch: published_batch,
+        source,
+    }) = result
+    else {
+        return Err(format!("expected Published, got {result:?}").into());
+    };
+    assert_eq!(oid.as_str(), fixture.head()?);
+    assert_eq!(published_batch, batch);
+    assert!(matches!(*source, Error::Io(_)), "{source:?}");
+    assert_eq!(fixture.commit_count()?, 2);
+    Ok(())
+}
+
+#[test]
+fn rewriting_an_executable_file_normalises_its_mode() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let path = item_path("reading");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            fixture.root().join(&path),
+            fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    external_commit(&fixture, &[&path], Some(0o100_755))?;
+    let repo = fixture.repo()?;
+    let head_mode = repo
+        .head()?
+        .peel_to_tree()?
+        .get_path(std::path::Path::new(&path))?
+        .filemode();
+    assert_eq!(head_mode, 0o100_755);
+    fixture.assert_clean()?;
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(Op::UpdateItems, vec![write(&path, item("Edited"))]),
+    )?;
+    fixture.assert_clean()?;
+    let index = fixture.repo()?.index()?;
+    let entry = index
+        .get_path(std::path::Path::new(&path), 0)
+        .ok_or("index entry")?;
+    assert_eq!(entry.mode, 0o100_644);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(fixture.root().join(&path))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "executable bits cleared");
+    }
+    Ok(())
+}

@@ -53,12 +53,14 @@
 //! - (i) Worktree: changed files are written or removed and the same paths are
 //!   refreshed in the repository index, so worktree and index equal HEAD. The
 //!   symlink check is repeated immediately before each write or removal, so a
-//!   symlink created after (c) is never followed.
+//!   symlink created after (c) is never followed. Written files are
+//!   non-executable and their index entries are pinned to mode `100644`, the
+//!   mode of the candidate tree. Any failure here, including a symlink found by
+//!   the repeated check, returns [`Error::Published`] carrying the Commit OID
+//!   and Batch: the Commit exists and HEAD points at it, and the worktree must
+//!   be reconciled with HEAD before the next write, which the dirty-worktree
+//!   rule enforces.
 //! - (j) The result carries the Batch and the 64-hex Commit OID.
-//!
-//! A failure in (i) happens after publication: the Commit exists and the
-//! worktree must be reconciled with HEAD before the next write, which the
-//! dirty-worktree rule enforces.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -488,7 +490,8 @@ impl<'a> Writer<'a> {
     /// [`Error::Format`], [`Error::DirtyWorktree`], [`Error::Validation`],
     /// [`Error::NotFound`], [`Error::Permission`], or
     /// [`Error::ConfirmationRequired`] before publication; repository or
-    /// filesystem errors at any step.
+    /// filesystem errors before publication; [`Error::Published`] when the
+    /// Commit is published but the worktree or index update failed.
     pub fn commit(
         &self,
         actor: &Actor,
@@ -567,7 +570,13 @@ impl<'a> Writer<'a> {
 
         // (i) worktree and index follow HEAD
         let oid = Oid::from_git(oid)?;
-        update_worktree(&repository, root, &candidate, &changes, &oid)?;
+        update_worktree(&repository, root, &candidate, &changes).map_err(|source| {
+            Error::Published {
+                oid: oid.clone(),
+                batch: request.batch,
+                source: Box::new(source),
+            }
+        })?;
 
         // (j)
         Ok(WriteResult {
@@ -1013,16 +1022,9 @@ fn update_worktree(
     root: &Path,
     tree: &Tree<'_>,
     changes: &[PathChange],
-    published: &Oid,
 ) -> Result<(), Error> {
     // A symlink may appear after (c); never follow one into another location.
-    let recheck = |path: &str| {
-        ensure_no_symlink(root, path).map_err(|error| {
-            Error::Validation(format!(
-                "commit {published} was published but the worktree was not updated: {error}"
-            ))
-        })
-    };
+    let recheck = |path: &str| ensure_no_symlink(root, path);
     let mut index = repository.index()?;
     for change in changes {
         if let ChangeKind::Renamed { from } = &change.kind {
@@ -1045,17 +1047,41 @@ fn update_worktree(
         }
         // Committed bytes are written verbatim: no smudge or EOL filters.
         fs::write(&target, blob.content())?;
+        clear_executable(&target)?;
         index.add_path(Path::new(&change.path))?;
-        // add_path hashes through clean filters; the index must name the
-        // committed blob even if an attribute file would alter the bytes.
+        // add_path hashes through clean filters and, without core.filemode,
+        // keeps a previous entry's 100755; the index must name the committed
+        // blob and mode or the path stays dirty against HEAD.
         if let Some(mut entry) = index.get_path(Path::new(&change.path), 0)
-            && entry.id != id
+            && (entry.id != id || entry.mode != FILE_MODE)
         {
             entry.id = id;
+            entry.mode = FILE_MODE;
             index.add(&entry)?;
         }
     }
     index.write()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clear_executable(target: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(target)?.permissions();
+    let mode = permissions.mode();
+    if mode & 0o111 != 0 {
+        permissions.set_mode(mode & !0o111);
+        fs::set_permissions(target, permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the unix signature; other platforms have no executable bit"
+)]
+const fn clear_executable(_target: &Path) -> Result<(), Error> {
     Ok(())
 }
 
@@ -1126,7 +1152,6 @@ mod tests {
         // Simulates a symlink created between path validation and publication.
         fs::create_dir(dir.path().join("lists"))?;
         link_dir(outside.path(), &dir.path().join("lists").join("reading"))?;
-        let published = Oid::parse(&"a".repeat(Oid::HEX_LEN))?;
         let result = update_worktree(
             &repository,
             dir.path(),
@@ -1135,11 +1160,9 @@ mod tests {
                 path: path.into(),
                 kind: ChangeKind::Added,
             }],
-            &published,
         );
         assert!(
-            matches!(&result, Err(Error::Validation(message))
-                if message.contains("was published but the worktree was not updated")),
+            matches!(&result, Err(Error::Validation(message)) if message.contains("symlink")),
             "{result:?}"
         );
         assert_eq!(

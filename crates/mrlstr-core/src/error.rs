@@ -2,7 +2,7 @@
 
 use ulid::Ulid;
 
-use crate::RuleLevel;
+use crate::{Oid, RuleLevel, commit::Batch};
 
 /// A recoverable domain or storage failure.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +25,19 @@ pub enum Error {
     ConfirmationRequired {
         /// Deleted repository-relative paths awaiting confirmation.
         paths: Vec<String>,
+    },
+    /// The Commit `oid` is published and HEAD points at it, but updating the
+    /// worktree or index failed; the worktree must be reconciled with HEAD
+    /// before the next write.
+    #[error("commit {oid} is published but the worktree or index was not updated")]
+    Published {
+        /// The published Commit.
+        oid: Oid,
+        /// Batch of the published Commit.
+        batch: Batch,
+        /// The worktree or index failure.
+        #[source]
+        source: Box<Self>,
     },
     /// Conflicting Item identities; empty for a non-Item conflict.
     #[error("conflicting items: {items:?}")]

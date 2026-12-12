@@ -503,6 +503,7 @@ pub enum Error {
     NotFound,
     Validation,
     ConfirmationRequired { paths: Vec<String> },
+    Published { oid: Oid, batch: Batch, source: Box<Error> },
 }
 ```
 
@@ -510,9 +511,11 @@ pub enum Error {
 `RuleLevel` (`none`, `read`, `propose`, `write`) the Grant gives it, so a
 later Proposal flow can distinguish Propose from None.
 Internal raw query is read-only, parameterized, and never exposed to clients;
-the Actor's visible Spaces constrain results. Storage diagnostics and published
-Commit recovery details accompany errors; this enum is the requested domain
-shape, not a decision to hide I/O failures.
+the Actor's visible Spaces constrain results. Storage diagnostics accompany
+errors; this enum is the requested domain shape, not a decision to hide I/O
+failures. `Published` means the Commit `oid` is published and HEAD points at
+it but the worktree or index update failed (`source`); the dirty-worktree rule
+blocks the next write until the worktree is reconciled with HEAD.
 
 ## Tests and gates
 
