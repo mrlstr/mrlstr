@@ -39,8 +39,8 @@ pub use domain::{GrantLevel, Kind};
 pub use error::Error;
 pub use format::FormatState;
 pub use history::{
-    HistoryAuthor, HistoryEntry, HistoryOptions, HistoryQuery, UndoResult, log, restore_list,
-    revert_commit, undo_batch,
+    HistoryAuthor, HistoryEntry, HistoryOptions, HistoryPage, HistoryQuery, UndoResult, log,
+    restore_list, revert_commit, undo_batch,
 };
 pub use index::{
     INDEX_FORMAT, Index, IndexedItem, LogicalRow, LogicalSnapshot, SyncMode, SyncReport,

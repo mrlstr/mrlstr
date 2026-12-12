@@ -39,11 +39,17 @@ pub enum Error {
         #[source]
         source: Box<Self>,
     },
-    /// Conflicting Item identities; empty for a non-Item conflict.
-    #[error("conflicting items: {items:?}")]
+    /// A change conflicts with the current state; nothing was written.
+    ///
+    /// `items` holds only Item ULIDs and is empty when no Item conflicts, for
+    /// example for a List manifest or a Context Entry; `paths` holds every
+    /// conflicting repository-relative path.
+    #[error("conflicting items {items:?} at paths {paths:?}")]
     Conflict {
         /// Conflicting Item ULIDs.
         items: Vec<Ulid>,
+        /// Conflicting repository-relative paths, Items included.
+        paths: Vec<String>,
     },
     /// HEAD's branch no longer pointed at the Commit the Writer prepared
     /// against when it tried to publish, so nothing was published. Objects

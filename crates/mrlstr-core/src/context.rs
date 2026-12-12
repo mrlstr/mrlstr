@@ -11,7 +11,7 @@ use crate::{
 
 const DEFAULT_TTL: Duration = Duration::from_hours(7 * 24);
 const MAX_TTL: Duration = Duration::from_hours(90 * 24);
-const SPACE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const SPACE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A portable Context Entry filename stem, validated without silently slugging.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

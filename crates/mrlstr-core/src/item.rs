@@ -330,6 +330,7 @@ fn reject_target_collisions(
             if moved.contains(&item.id) {
                 return Err(Error::Conflict {
                     items: vec![item.id],
+                    paths: vec![list.item_path(item.id)],
                 });
             }
         }
