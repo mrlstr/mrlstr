@@ -128,6 +128,7 @@ fn seed_all_fields(fixture: &Fixture, index: &mut Index) -> TestResult<Ulid> {
     let created = list::create(
         &fixture.space,
         ListInput {
+            completable: false,
             name: "All fields".into(),
             kind: Kind::Checklist,
             fields,
@@ -261,6 +262,7 @@ fn schema_rename_move_and_delete_equal_rebuild() -> TestResult {
         &fixture.space,
         list_id,
         ListSchema {
+            completable: false,
             name: None,
             fields,
             commit_template: None,
@@ -742,6 +744,7 @@ fn create_space(
     list::create(
         &space,
         ListInput {
+            completable: false,
             name: "Reading".into(),
             kind: Kind::Checklist,
             fields: vec![],
@@ -836,6 +839,7 @@ fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
     let result = list::create(
         &space,
         ListInput {
+            completable: false,
             name: "Reading".into(),
             kind: Kind::Checklist,
             fields: vec![],

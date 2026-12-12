@@ -78,6 +78,7 @@ impl Fixture {
         let list = list::create(
             &space,
             ListInput {
+                completable: false,
                 name: "Reading".into(),
                 kind: Kind::Checklist,
                 fields: vec![],

@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use serde_json::{Number, Value};
 use ulid::Ulid;
 
-use crate::{Error, Field, FieldType, Kind, ListManifest, manifest, slug};
+use crate::{Error, Field, FieldType, ListManifest, manifest, slug};
 
 /// Reserved single-line age envelope prefix; not ciphertext verification or decryption.
 pub const SECRET_ENVELOPE_PREFIX: &str = "age:";
@@ -59,7 +59,7 @@ pub struct ItemDocument {
     pub id: Ulid,
     /// Mandatory nonblank title; whitespace, BOM, and zero-width-only text is rejected.
     pub title: String,
-    /// Applicable only to Checklist until the opt-in format key is specified.
+    /// Optional completion state, applicable only to completable Lists.
     pub done: Option<bool>,
     /// Nonempty printable ASCII fractional ordering key.
     pub sort: String,
@@ -121,7 +121,7 @@ impl ItemDocument {
     /// Validate front matter without performing storage or permission checks.
     ///
     /// # Errors
-    /// Rejects blank titles, invalid sort/timestamps, non-Checklist `done`,
+    /// Rejects blank titles, invalid sort/timestamps, `done` on non-completable Lists,
     /// unknown/reserved keys, mismatched types, and plaintext Secret Fields.
     pub fn validate(&self, list: &ListManifest) -> Result<(), Error> {
         list.validate()?;
@@ -132,7 +132,7 @@ impl ItemDocument {
             return Err(invalid("sort must be nonempty printable ASCII"));
         }
         timestamp(&self.created)?;
-        if self.done.is_some() && list.kind != Kind::Checklist {
+        if self.done.is_some() && !list.is_completable() {
             return Err(invalid(
                 "done is allowed only for Checklist Lists until opt-in is specified",
             ));

@@ -90,6 +90,7 @@ fn create_list(space: &Space, name: &str, actor: &Actor, grant: &Grant) -> TestR
     Ok(list::create(
         space,
         ListInput {
+            completable: false,
             name: name.into(),
             kind: Kind::Checklist,
             fields: vec![],
@@ -1318,6 +1319,7 @@ fn revert_rejects_items_left_without_their_list() -> TestResult {
     let temp = list::create(
         &home.space,
         ListInput {
+            completable: false,
             name: "Temp".into(),
             kind: Kind::Checklist,
             fields: vec![],

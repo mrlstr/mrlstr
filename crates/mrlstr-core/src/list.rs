@@ -27,17 +27,21 @@ pub struct ListInput {
     pub name: String,
     /// Default presentation.
     pub kind: Kind,
+    /// Explicit completion opt-in; Checklist is always completable.
+    pub completable: bool,
     /// Ordered Field definitions.
     pub fields: Vec<Field>,
     /// Validated reservation; not automatically applied.
     pub commit_template: Option<String>,
 }
 
-/// Replacement Fields and Commit Template; omitted name keeps the current name.
+/// Replacement completion opt-in, Fields, and Commit Template; omitted name is kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListSchema {
     /// Optional display-name replacement; use rename to change the slug too.
     pub name: Option<String>,
+    /// Replacement completion opt-in; cannot disable implicit Checklist completion.
+    pub completable: bool,
     /// Complete replacement Field definitions.
     pub fields: Vec<Field>,
     /// Replacement template; None removes it.
@@ -145,6 +149,7 @@ pub fn create(
             id: Ulid::generate(),
             name: input.name,
             kind: input.kind,
+            completable: input.completable,
             fields: input.fields,
             views: vec![],
             commit: input
@@ -174,7 +179,8 @@ pub fn create(
 /// this Space and Actor, [`Error::NotFound`] for an unknown List, and
 /// [`Error::Validation`] for an invalid schema, a secrecy change of a Field
 /// that any Item has a value for (in either direction), or an Item value
-/// incompatible with the new Field types.
+/// incompatible with the new Field types, or disabling completion while any
+/// Item carries `done`.
 /// Also returns any [`crate::Writer::commit`] error, including
 /// [`Error::Permission`] for a denied path of the actual diff and
 /// [`Error::Published`] after publication.
@@ -192,6 +198,7 @@ pub fn update_schema(
         next.manifest.name = name;
     }
     next.manifest.fields = schema.fields;
+    next.manifest.completable = schema.completable;
     next.manifest.commit = schema
         .commit_template
         .map(|template| CommitTemplate { template });
@@ -208,13 +215,16 @@ pub fn update_schema(
         })
         .map(|field| field.key.as_str())
         .collect();
-    let affects_items = old.manifest.fields.iter().any(|field| {
-        next.manifest
-            .fields
-            .iter()
-            .find(|next| next.key == field.key)
-            .is_none_or(|next| next.field_type != field.field_type || next.secret != field.secret)
-    });
+    let affects_items = (old.manifest.is_completable() && !next.manifest.is_completable())
+        || old.manifest.fields.iter().any(|field| {
+            next.manifest
+                .fields
+                .iter()
+                .find(|next| next.key == field.key)
+                .is_none_or(|next| {
+                    next.field_type != field.field_type || next.secret != field.secret
+                })
+        });
     let items = if affects_items {
         documents(space, &old)?
     } else {

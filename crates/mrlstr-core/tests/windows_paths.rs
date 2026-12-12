@@ -20,6 +20,7 @@ fn windows_paths_crlf_longpaths() -> TestResult {
     let created = list::create(
         &fixture.space,
         ListInput {
+            completable: false,
             name: "portable-".repeat(26),
             kind: Kind::Checklist,
             fields: vec![],
