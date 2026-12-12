@@ -152,6 +152,13 @@ Design questions settled in conversation. Each entry says what was decided and w
 - `space::create` takes no Space lock. It already holds the Profile lock from slug choice through registration, and the Space it publishes the root Commit into is a directory it has just reserved with `fs::create_dir` (which fails if the directory exists), so no other core writer can know the Space yet. The Writer's compare-and-swap on the unborn branch still rejects anything that wins that race.
 - The lock is advisory. Writers that ignore it, such as the system Git or another tool committing into the Space, are still caught by the Writer's compare-and-swap on HEAD's branch, which returns `Error::HeadMoved` and publishes nothing; `writer_without_lock_still_cas_fails` keeps that backstop tested.
 
+## 2026-12-12 — M1 wrap-up
+
+- Commit Templates stay a validated reservation in M1: `[commit] template` in `_list.toml` is parsed and checked, `subject::render_subject` exists, and the Writer keeps using the default subjects. Rendering moves to the milestone that adds the desktop preview, so the git log stays uniform until a user can see what a template produces.
+- Non-Checklist Lists opt into `done` with `completable = true` in `_list.toml`; `kind = "checklist"` implies it. Tracked as [#29](https://github.com/mrlstr/mrlstr/issues/29); until it lands, `done` is still Checklist-only.
+- The watcher's 100 ms default debounce is the settled M1 value, still configurable through `WatcherConfig`. The macOS timing sensitivity in [#28](https://github.com/mrlstr/mrlstr/issues/28) is about the test's 50 ms setting on CI, not the default.
+- The remaining draft values from the spec's open items are now settled by implementation and earlier entries: ASCII slug fallback and device-name rules (#8), Context key grammar and the 2 MiB cap (#12), the index SQL (#13, byte-identical to the spec), cross-Space partial publication reporting (`MoveResult`/`UndoResult` with `partial` and the published OIDs, #11 and #15), and storage-error payloads (`Error::Published { oid, batch, source }`, #10).
+
 ## 2026-12-12 — #29 completable
 
 - `_list.toml` accepts the boolean `completable` opt-in, default false. Checklist Lists are implicitly completable regardless of the stored flag; `ListManifest::is_completable` combines the Kind and explicit opt-in without changing either. Canonical output sorts `completable` with the other root keys. List creation and schema replacement expose the flag. Disabling effective completion revalidates every Item and rejects any present `done` (including false) with the existing Validation message, without publishing or removing completion values; an absent `done` permits the change.
