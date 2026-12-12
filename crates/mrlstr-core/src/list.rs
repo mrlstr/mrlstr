@@ -1,4 +1,8 @@
 //! List and Field CRUD through the attributed Writer.
+//!
+//! Every write holds [`Space::lock_writes`] from before it reads the state it
+//! is based on through publication, with the Writer pinned to the HEAD read
+//! under the lock.
 use crate::{
     Actor, CommitTemplate, Error, FORMAT, Field, FileChange, Grant, ItemDocument, Kind,
     ListManifest, Op, WriteResult, crud,
@@ -130,7 +134,7 @@ pub fn create(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<List>, Error> {
-    crud::authorize(space, actor, grant)?;
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let used = crud::entries(space.root(), "lists")?;
     let refs: Vec<_> = used.iter().map(String::as_str).collect();
     let slug = slug::derive(&input.name, SlugKind::List, &refs);
@@ -151,6 +155,7 @@ pub fn create(
     let changes = vec![crud::write(list.manifest_path(), list.manifest.to_toml()?)];
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &crate::SubjectContext::new(Op::CreateList, 1, &list.manifest.name),
@@ -180,6 +185,7 @@ pub fn update_schema(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<List>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let old = resolve(space, id, actor, grant)?;
     let mut next = old.clone();
     if let Some(name) = schema.name {
@@ -239,6 +245,7 @@ pub fn update_schema(
     }
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &crate::SubjectContext::new(Op::UpdateListSchema, 1, &next.manifest.name),
@@ -263,6 +270,7 @@ pub fn rename(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<List>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let old = resolve(space, id, actor, grant)?;
     let used = crud::entries(space.root(), "lists")?;
     let refs: Vec<_> = used
@@ -293,6 +301,7 @@ pub fn rename(
     }
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &crate::SubjectContext::new(Op::RenameList, 1, name),
@@ -315,6 +324,7 @@ pub fn delete(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<()>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let list = resolve(space, id, actor, grant)?;
     let mut changes = vec![FileChange::Delete {
         path: list.manifest_path(),
@@ -326,6 +336,7 @@ pub fn delete(
     }
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &crate::SubjectContext::new(Op::DeleteList, 1, &list.manifest.name),

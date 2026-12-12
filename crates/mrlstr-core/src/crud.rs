@@ -1,20 +1,29 @@
 //! Shared filesystem boundary for unindexed CRUD.
 use crate::{
     Actor, CommitRequest, Error, FileChange, Grant, ItemDocument, Oid, RuleLevel, SubjectContext,
-    WriteResult, Writer, list::List, space::Space,
+    WriteResult, Writer,
+    list::List,
+    space::{Space, SpaceWriteLock},
 };
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
+/// Require the Grant to be bound to this Space and Actor, reading nothing.
+pub(crate) fn bind(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
     if space.id() != Some(grant.space_id()) || grant.actor() != actor.identity() {
         return Err(Error::Permission {
             path: String::new(),
             level: RuleLevel::None,
         });
     }
+    Ok(())
+}
+
+/// [`bind`], then require `_space.toml` to still carry the Space id.
+pub(crate) fn authorize(space: &Space, actor: &Actor, grant: &Grant) -> Result<(), Error> {
+    bind(space, actor, grant)?;
     let manifest = crate::SpaceManifest::parse(&read(space.root(), "_space.toml")?)?;
     if space.id() != Some(manifest.id) {
         return Err(Error::Validation(
@@ -126,8 +135,60 @@ pub(crate) fn write(path: String, bytes: String) -> FileChange {
     }
 }
 
+/// Proof that the Space write lock is held, with the HEAD read under it.
+///
+/// Every CRUD write acquires one guard before reading the state it bases the
+/// write on and publishes through [`Self::writer`], so the Writer refuses to
+/// publish on any HEAD other than the one the write was prepared against.
+/// Helpers that publish take `&WriteGuard` instead of locking again: a second
+/// lock on the same file from one thread blocks forever.
+pub(crate) struct WriteGuard {
+    _lock: SpaceWriteLock,
+    head: Option<Oid>,
+}
+
+impl WriteGuard {
+    /// Check the Grant binding, take the Space write lock, then validate
+    /// `_space.toml` and read HEAD under it.
+    ///
+    /// The binding check reads nothing, so an unbound Grant never waits for,
+    /// or creates, the lock file; the manifest is read only under the lock,
+    /// because a locked writer may be replacing it.
+    pub(crate) fn acquire(space: &Space, actor: &Actor, grant: &Grant) -> Result<Self, Error> {
+        bind(space, actor, grant)?;
+        Self::with_lock(space, actor, grant, space.lock_writes()?)
+    }
+
+    /// Complete a guard from a lock already held on `space`.
+    pub(crate) fn with_lock(
+        space: &Space,
+        actor: &Actor,
+        grant: &Grant,
+        lock: SpaceWriteLock,
+    ) -> Result<Self, Error> {
+        authorize(space, actor, grant)?;
+        let repository = crate::commit::open_repository(space)?;
+        let head = match repository.head() {
+            Ok(head) => Some(Oid::from_git(head.peel_to_commit()?.id())?),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { _lock: lock, head })
+    }
+
+    /// A Writer pinned to the HEAD read under the lock.
+    pub(crate) fn writer<'s>(&self, space: &'s Space) -> Writer<'s> {
+        let writer = Writer::new(space);
+        match &self.head {
+            Some(head) => writer.with_expected_head(head.clone()),
+            None => writer.with_expected_unborn(),
+        }
+    }
+}
+
 pub(crate) fn commit<T>(
     space: &Space,
+    guard: &WriteGuard,
     actor: &Actor,
     grant: &Grant,
     subject: &SubjectContext,
@@ -135,7 +196,7 @@ pub(crate) fn commit<T>(
     value: T,
 ) -> Result<WriteResult<T>, Error> {
     let request = CommitRequest::new(subject.op, subject.default_subject()?, changes);
-    let result = Writer::new(space).commit(actor, grant, &request)?;
+    let result = guard.writer(space).commit(actor, grant, &request)?;
     Ok(WriteResult {
         value,
         batch: result.batch,

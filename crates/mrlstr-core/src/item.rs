@@ -1,4 +1,9 @@
 //! Item CRUD and identity-preserving moves; all publication goes through Writer.
+//!
+//! Every write holds [`Space::lock_writes`] from before it reads the state it
+//! is based on through publication, with the Writer pinned to the HEAD read
+//! under the lock; a cross-Space move holds both Spaces' locks, taken in Space
+//! ULID order.
 use crate::{
     Actor, Batch, Clock, CommitRequest, Error, FieldValue, FileChange, Grant, ItemDocument, Oid,
     Op, Profile, SubjectContext, WriteResult, Writer, crud, fractional, list,
@@ -155,6 +160,7 @@ pub fn add_with_clock(
     grant: &Grant,
     clock: Clock,
 ) -> Result<WriteResult<Vec<Item>>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let list = list::resolve(space, list_id, actor, grant)?;
     let existing = list::documents(space, &list)?;
     // A hand-edited file may hold a key outside base-62; append after the
@@ -194,7 +200,8 @@ pub fn add_with_clock(
         SubjectContext::new(Op::AddItems, items.len(), &list.manifest.name).default_subject()?,
         changes,
     );
-    let result = Writer::new(space)
+    let result = guard
+        .writer(space)
         .with_clock(clock)
         .commit(actor, grant, &request)?;
     Ok(WriteResult {
@@ -221,6 +228,7 @@ pub fn update(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<Vec<Item>>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let list = list::resolve(space, list_id, actor, grant)?;
     let mut changes = vec![];
     let mut items = vec![];
@@ -264,6 +272,7 @@ pub fn update(
     }
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &SubjectContext::new(Op::UpdateItems, changes.len(), &list.manifest.name),
@@ -286,6 +295,7 @@ pub fn delete(
     actor: &Actor,
     grant: &Grant,
 ) -> Result<WriteResult<()>, Error> {
+    let guard = crud::WriteGuard::acquire(space, actor, grant)?;
     let list = list::resolve(space, list_id, actor, grant)?;
     let mut changes = vec![];
     for id in ids {
@@ -296,6 +306,7 @@ pub fn delete(
     }
     crud::commit(
         space,
+        &guard,
         actor,
         grant,
         &SubjectContext::new(Op::DeleteItems, ids.len(), &list.manifest.name),
@@ -409,10 +420,11 @@ pub fn move_to(
     };
     let source_grant = find_grant(from.space_id)?;
     let target_grant = find_grant(to.space_id)?;
-    let source = space::open(profile, from.space_id, actor, Some(source_grant))?;
-    let target = space::open(profile, to.space_id, actor, Some(target_grant))?;
-    source.ensure_writable()?;
-    target.ensure_writable()?;
+    let LockedMove {
+        source,
+        target,
+        guards,
+    } = LockedMove::acquire(profile, (source_grant, target_grant), actor)?;
     let source_list = list::resolve(&source, from.list_id, actor, source_grant)?;
     let target_list = list::resolve(&target, to.list_id, actor, target_grant)?;
     let mut seen = HashSet::new();
@@ -462,8 +474,9 @@ pub fn move_to(
             .default_subject()?,
         copied,
     );
+    let source_writer = guards.source.writer(&source);
     if from.space_id == to.space_id {
-        let result = Writer::new(&source).commit(actor, source_grant, &copy)?;
+        let result = source_writer.commit(actor, source_grant, &copy)?;
         let oid = crud::single_commit(&result)?;
         return Ok(MoveResult {
             batch: result.batch,
@@ -480,8 +493,7 @@ pub fn move_to(
         deleted,
     )
     .with_batch(copy.batch);
-    let source_writer = Writer::new(&source);
-    let target_writer = Writer::new(&target);
+    let target_writer = guards.target().writer(&target);
     target_writer.preflight(actor, target_grant, &copy)?;
     source_writer.preflight(actor, source_grant, &delete)?;
     publish_move(
@@ -495,6 +507,70 @@ pub fn move_to(
     )
 }
 
+/// The write locks a move holds: one for a same-Space move, both Spaces'
+/// for a cross-Space move.
+struct MoveGuards {
+    source: crud::WriteGuard,
+    target: Option<crud::WriteGuard>,
+}
+
+/// The opened source and target Spaces of a move and the locks it holds.
+struct LockedMove {
+    source: Space,
+    target: Space,
+    guards: MoveGuards,
+}
+
+impl LockedMove {
+    /// Locate both Spaces from `_space.toml` alone, lock them in Space ULID
+    /// order (the order `undo_batch` uses, so moves in opposite directions
+    /// cannot each hold one lock and wait for the other), and only then open
+    /// them, because opening scans List manifests that a locked writer may be
+    /// replacing.
+    fn acquire(
+        profile: &Profile,
+        (source_grant, target_grant): (&Grant, &Grant),
+        actor: &Actor,
+    ) -> Result<Self, Error> {
+        let source_id = source_grant.space_id();
+        let target_id = target_grant.space_id();
+        let source_root = space::locate(profile, source_id, actor, Some(source_grant))?;
+        let target_root = space::locate(profile, target_id, actor, Some(target_grant))?;
+        let (source_lock, target_lock) = match source_id.cmp(&target_id) {
+            std::cmp::Ordering::Equal => (space::lock_root(&source_root)?, None),
+            std::cmp::Ordering::Less => {
+                let source = space::lock_root(&source_root)?;
+                (source, Some(space::lock_root(&target_root)?))
+            }
+            std::cmp::Ordering::Greater => {
+                let target = space::lock_root(&target_root)?;
+                (space::lock_root(&source_root)?, Some(target))
+            }
+        };
+        let source = Space::open(&source_root)?;
+        let target = Space::open(&target_root)?;
+        source.ensure_writable()?;
+        target.ensure_writable()?;
+        let guards = MoveGuards {
+            source: crud::WriteGuard::with_lock(&source, actor, source_grant, source_lock)?,
+            target: target_lock
+                .map(|lock| crud::WriteGuard::with_lock(&target, actor, target_grant, lock))
+                .transpose()?,
+        };
+        Ok(Self {
+            source,
+            target,
+            guards,
+        })
+    }
+}
+
+impl MoveGuards {
+    /// The guard for the target Space, which is the source's for a same-Space move.
+    fn target(&self) -> &crud::WriteGuard {
+        self.target.as_ref().unwrap_or(&self.source)
+    }
+}
 fn publish_move(
     target: &Writer<'_>,
     source: &Writer<'_>,

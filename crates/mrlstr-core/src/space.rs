@@ -43,7 +43,9 @@ pub struct SpaceSummary {
 ///
 /// Failure can leave an orphan directory, but never a dangling Profile reference.
 /// The whole operation holds the Profile lock, so concurrent creates through
-/// any handle choose distinct slugs and keep every reference.
+/// any handle choose distinct slugs and keep every reference. It takes no
+/// Space write lock: the root Commit goes into a directory this call has just
+/// reserved, which no other core writer can know yet.
 ///
 /// # Errors
 /// Returns [`Error::Permission`] for an Agent before any directory is
@@ -140,14 +142,7 @@ pub fn open(
     actor: &crate::Actor,
     grant: Option<&crate::Grant>,
 ) -> Result<Space, Error> {
-    if actor.identity().kind() == crate::ActorKind::Agent
-        && !grant.is_some_and(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
-    {
-        return Err(Error::Permission {
-            path: String::new(),
-            level: crate::RuleLevel::None,
-        });
-    }
+    require_grant(id, actor, grant)?;
     profile.manifest().validate_paths(&profile.paths().data)?;
     for reference in &profile.manifest().spaces {
         let space = Space::open(&profile.paths().data.join(&reference.path))?;
@@ -201,6 +196,23 @@ pub fn list(
         }
     }
     Ok(summaries)
+}
+
+/// An Agent may reach a Space only through a Grant bound to it and to `id`.
+fn require_grant(
+    id: ulid::Ulid,
+    actor: &crate::Actor,
+    grant: Option<&crate::Grant>,
+) -> Result<(), Error> {
+    if actor.identity().kind() == crate::ActorKind::Agent
+        && !grant.is_some_and(|grant| grant.actor() == actor.identity() && grant.space_id() == id)
+    {
+        return Err(Error::Permission {
+            path: String::new(),
+            level: crate::RuleLevel::None,
+        });
+    }
+    Ok(())
 }
 
 /// The Space ULID from a supported manifest or the raw `id` of a future one.
@@ -280,15 +292,7 @@ impl Space {
     /// Returns repository errors if the Git directory cannot be found and
     /// filesystem errors if the lock file cannot be opened or locked.
     pub fn lock_writes(&self) -> Result<SpaceWriteLock, Error> {
-        let git_dir = Repository::open(&self.root)?.path().to_path_buf();
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(git_dir.join(WRITE_LOCK_FILE))?;
-        file.lock()?;
-        Ok(SpaceWriteLock { _file: file })
+        lock_root(&self.root)
     }
 
     /// Reject writes before touching files, the Git index, or history.
@@ -330,6 +334,54 @@ pub struct SpaceWriteLock {
 }
 
 const WRITE_LOCK_FILE: &str = "mrlstr-write.lock";
+
+/// [`Space::lock_writes`] for a repository root that has not been opened yet.
+pub(crate) fn lock_root(root: &Path) -> Result<SpaceWriteLock, Error> {
+    let git_dir = Repository::open(root)?.path().to_path_buf();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(git_dir.join(WRITE_LOCK_FILE))?;
+    file.lock()?;
+    Ok(SpaceWriteLock { _file: file })
+}
+
+/// The root of the registered Space with `id`, found from `_space.toml`
+/// alone, so a writer can take the lock before [`Space::open`] scans List
+/// manifests that a locked writer may be replacing.
+///
+/// Applies the same Agent Grant check as [`open`]. A `_space.toml` that
+/// does not parse may be mid-rewrite, so it is reread under that Space's lock
+/// before it counts as an error.
+pub(crate) fn locate(
+    profile: &crate::profile::Profile,
+    id: ulid::Ulid,
+    actor: &crate::Actor,
+    grant: Option<&crate::Grant>,
+) -> Result<PathBuf, Error> {
+    require_grant(id, actor, grant)?;
+    profile.manifest().validate_paths(&profile.paths().data)?;
+    for reference in &profile.manifest().spaces {
+        let root = profile.paths().data.join(&reference.path).canonicalize()?;
+        let found = if let Ok(found) = manifest_identity(&root) {
+            found
+        } else {
+            let _lock = lock_root(&root)?;
+            manifest_identity(&root)?
+        };
+        if found == Some(id) {
+            return Ok(root);
+        }
+    }
+    Err(Error::NotFound)
+}
+
+fn manifest_identity(root: &Path) -> Result<Option<ulid::Ulid>, Error> {
+    let input = fs::read_to_string(contained(root, &root.join("_space.toml"))?)?;
+    Ok(identity(&SpaceManifest::read(&input)?))
+}
 
 fn read_state(root: &Path) -> Result<FormatState<SpaceManifest>, Error> {
     let input = fs::read_to_string(contained(root, &root.join("_space.toml"))?)?;
