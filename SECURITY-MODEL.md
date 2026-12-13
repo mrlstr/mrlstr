@@ -254,7 +254,12 @@ M1 pattern (release only, 3x multiplier in CI, no time assertions on Windows).
 - **Windows protection is inherited.** No explicit DACL is set; a test catches
   a permissive state root but cannot prevent a later ACL change.
 - **Index reads are trusted.** Agent-facing reads use `query::items`, which binds
-  the Grant and filters every Item path with bounded refill in one snapshot.
+  the Grant and filters every Item path with batched refill in one snapshot.
+  Page and explicit-rule Group examination caps apply only after a readable
+  Item is found; wholly denied Lists return no rows, no Cursor, and empty
+  requested counts, like empty Lists. Undeclared select `eq` and `in` operands
+  are accepted only when a readable Item holds them in that snapshot; denied-only
+  and unknown values produce the identical Validation message.
 
 ## Cursor entropy dependency provenance
 

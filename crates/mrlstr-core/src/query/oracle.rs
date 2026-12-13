@@ -201,6 +201,13 @@ pub(super) fn scalar_cmp(a: &Value, b: &Value, nocase: bool) -> Ordering {
     }
 }
 
+pub(super) fn choice_rank(choices: &[&str], value: &Value) -> usize {
+    choices
+        .iter()
+        .position(|s| Some(*s) == value.as_str())
+        .unwrap_or(choices.len())
+}
+
 fn component(
     name: &str,
     dir: SortDir,
@@ -240,13 +247,7 @@ fn component(
             .ok()
             .flatten()
             .map_or(Ordering::Equal, |choices| {
-                let position = |v: &Value| {
-                    choices
-                        .iter()
-                        .position(|s| Some(*s) == v.as_str())
-                        .unwrap_or(choices.len())
-                };
-                position(&av).cmp(&position(&bv))
+                choice_rank(&choices, &av).cmp(&choice_rank(&choices, &bv))
             })
     } else {
         Ordering::Equal

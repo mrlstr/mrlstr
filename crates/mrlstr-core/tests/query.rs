@@ -15,6 +15,156 @@ fn request(value: serde_json::Value) -> TestResult<QueryRequest> {
 }
 
 #[test]
+fn undeclared_select_values_on_denied_items_fail_like_unknown_values() -> TestResult {
+    use mrlstr_core::{Grant, GrantLevel, PathRule, RuleLevel};
+    let f = QueryFixture::new(&[json!({"status":"archived"})], true, true)?;
+    let grant = Grant::new(
+        space_id(),
+        common::agent().identity(),
+        GrantLevel::Read,
+        vec![PathRule::new("lists/**", RuleLevel::None)],
+        false,
+    )?;
+    for op in ["eq", "in"] {
+        let mut messages = Vec::new();
+        for value in ["archived", "never-held"] {
+            let value = if op == "in" {
+                json!([value])
+            } else {
+                json!(value)
+            };
+            let result = query::items(
+                &f.reader,
+                &f.fixture.space,
+                f.request(json!({"filter":{"field":"status","op":op,"value":value}}))?,
+                &common::agent(),
+                &grant,
+            );
+            let Err(Error::Validation(message)) = result else {
+                return Err(format!("expected Validation, got {result:?}").into());
+            };
+            messages.push(message);
+        }
+        assert_eq!(messages[0], messages[1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn undeclared_select_values_on_readable_items_accept_eq_and_in() -> TestResult {
+    use mrlstr_core::{Grant, GrantLevel, PathRule, RuleLevel};
+    let f = QueryFixture::new(
+        &[json!({"status":"archived"}), json!({"status":"open"})],
+        true,
+        true,
+    )?;
+    let item = &f.reader.items_in_list(space_id(), f.list.id)?[0];
+    let grant = Grant::new(
+        space_id(),
+        common::agent().identity(),
+        GrantLevel::Read,
+        vec![
+            PathRule::new("lists/**", RuleLevel::None),
+            PathRule::new(&item.path, RuleLevel::Read),
+        ],
+        false,
+    )?;
+    for op in ["eq", "in"] {
+        let value = if op == "in" {
+            json!(["archived"])
+        } else {
+            json!("archived")
+        };
+        let page = query::items(
+            &f.reader,
+            &f.fixture.space,
+            f.request(json!({"filter":{"field":"status","op":op,"value":value}}))?,
+            &common::agent(),
+            &grant,
+        )?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].item.id, item.id);
+    }
+    Ok(())
+}
+
+#[test]
+fn sixty_four_distinct_filter_fields_support_sort_group_and_paging() -> TestResult {
+    use std::fmt::Write as _;
+    let fixture = Fixture::initialized()?;
+    let mut manifest = common::LIST_TOML.replace("checklist", "table");
+    for n in 0..70 {
+        write!(
+            manifest,
+            "[[fields]]\nkey = \"k{n:02}\"\nname = \"k{n:02}\"\ntype = \"text\"\n"
+        )?;
+    }
+    manifest.push_str("[[fields]]\nkey = \"k70\"\nname = \"k70\"\ntype = \"checkbox\"\n");
+    let list = ListManifest::parse(&manifest)?;
+    let mut changes = vec![common::write("lists/reading/_list.toml", manifest)];
+    for n in 1..=3_u128 {
+        let id = ulid::Ulid::from(n);
+        let mut markdown = format!(
+            "---\nid: \"{id}\"\ntitle: \"Item {n}\"\nsort: \"a0\"\ncreated: \"2026-12-12T00:00:00Z\"\n"
+        );
+        for k in 0..70 {
+            writeln!(markdown, "k{k:02}: \"{}\"", 4 - n)?;
+        }
+        markdown.push_str("k70: true\n---\n");
+        changes.push(common::write(
+            &format!("lists/reading/items/{id}.md"),
+            markdown,
+        ));
+    }
+    fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &common::request(mrlstr_core::Op::CreateList, changes),
+    )?;
+    let dir = tempfile::tempdir()?;
+    let mut index = Index::open_path(&dir.path().join("index.sqlite"))?;
+    index.sync_space(&fixture.space)?;
+    let reader = index.reader_factory().open()?;
+    let leaves = (0..64)
+        .map(|n| json!({"field":format!("k{n:02}"),"op":"is_set"}))
+        .collect::<Vec<_>>();
+    let mut request = request(
+        json!({"list":list.id.to_string(),"filter":{"and":leaves},"sort":[{"field":"k64","dir":"asc"}],"group_by":{"field":"k70"},"limit":1}),
+    )?;
+    let mut expected = reader.items_in_list(space_id(), list.id)?;
+    for item in &expected {
+        assert!(query::matches(
+            request.filter.as_ref().ok_or("missing filter")?,
+            item,
+            &list.fields,
+            false
+        )?);
+    }
+    expected.sort_by(|a, b| {
+        query::compare(&request.sort, request.group_by.as_ref(), a, b, &list.fields)
+    });
+    let mut actual = Vec::new();
+    loop {
+        let page = query::items(
+            &reader,
+            &fixture.space,
+            request.clone(),
+            &human(),
+            &human_grant(),
+        )?;
+        assert_eq!(page.groups.ok_or("missing groups")?[0].count, 3);
+        actual.extend(page.rows.into_iter().map(|row| row.item));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            break;
+        }
+        assert!(actual.len() <= 3);
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
 fn every_operator_matches_the_oracle_and_invalid_types_name_the_field() -> TestResult {
     let f = QueryFixture::new(
         &[
@@ -142,23 +292,41 @@ fn reject_invalid_operands(f: &QueryFixture) -> TestResult {
 fn refill_cap_cursor_hides_the_denied_anchor_and_continues() -> TestResult {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use mrlstr_core::{Grant, GrantLevel, PathRule, RuleLevel};
-    let data = (0..501)
-        .map(|n| json!({"title":format!("Denied {n}")}))
+    let data = (0..=502)
+        .map(|n| match n {
+            0 => json!({"title":"A readable","sort":"a0"}),
+            502 => json!({"title":"Z readable","sort":"a1"}),
+            _ => json!({"title":format!("Denied {n}"),"sort":format!("zz{n:04}")}),
+        })
         .collect::<Vec<_>>();
     let f = QueryFixture::new(&data, false, true)?;
     let all = f.reader.items_in_list(space_id(), f.list.id)?;
-    let last = all.last().ok_or("missing last Item")?;
+    let first = all
+        .iter()
+        .find(|item| item.id == ulid::Ulid::from(1_u128))
+        .ok_or("missing first Item")?;
+    let last = all
+        .iter()
+        .find(|item| item.id == ulid::Ulid::from(503_u128))
+        .ok_or("missing last Item")?;
     let grant = Grant::new(
         space_id(),
         common::agent().identity(),
         GrantLevel::Read,
         vec![
             PathRule::new("lists/**", RuleLevel::None),
+            PathRule::new(&first.path, RuleLevel::Read),
             PathRule::new(&last.path, RuleLevel::Read),
         ],
         false,
     )?;
-    let mut request = f.request(json!({"limit":1}))?;
+    let mut request = f.request(json!({"limit":2,"sort":[{"field":"title","dir":"asc"}]}))?;
+    let ordered = f.oracle(&request)?;
+    let anchor = &ordered[499];
+    // Title order puts Item 97 after 498 denied Items and the first readable Item.
+    assert_eq!(anchor.id, ulid::Ulid::from(98_u128));
+    assert_eq!(anchor.title, "Denied 97");
+    assert_eq!(anchor.sort, "zz0097");
     let page = query::items(
         &f.reader,
         &f.fixture.space,
@@ -166,11 +334,24 @@ fn refill_cap_cursor_hides_the_denied_anchor_and_continues() -> TestResult {
         &common::agent(),
         &grant,
     )?;
-    assert_eq!(page.rows, []);
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].item.id, first.id);
     let cursor = page.next_cursor.ok_or("missing cap cursor")?;
-    let decoded = String::from_utf8_lossy(&URL_SAFE_NO_PAD.decode(&cursor.0)?).into_owned();
-    let anchor = &all[499];
-    assert!(!decoded.contains(&anchor.id.to_string()) && !decoded.contains(&anchor.title));
+    let decoded = URL_SAFE_NO_PAD.decode(&cursor.0)?;
+    let anchor_id = anchor.id.to_string();
+    for plaintext in [
+        anchor_id.as_str(),
+        anchor.title.as_str(),
+        anchor.sort.as_str(),
+        "Denied",
+        "zz",
+    ] {
+        assert!(
+            !decoded
+                .windows(plaintext.len())
+                .any(|bytes| bytes == plaintext.as_bytes())
+        );
+    }
     request.cursor = Some(cursor);
     let page = query::items(
         &f.reader,
@@ -179,8 +360,43 @@ fn refill_cap_cursor_hides_the_denied_anchor_and_continues() -> TestResult {
         &common::agent(),
         &grant,
     )?;
+    assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].item.id, last.id);
     assert!(page.next_cursor.is_none());
+    Ok(())
+}
+
+#[test]
+fn rule_denied_list_with_more_items_than_the_cap_equals_an_empty_list() -> TestResult {
+    use mrlstr_core::{Grant, GrantLevel, PathRule, RuleLevel};
+    let data = (0..501)
+        .map(|n| json!({"title":format!("Denied {n}")}))
+        .collect::<Vec<_>>();
+    let f = QueryFixture::new(&data, false, true)?;
+    let grant = Grant::new(
+        space_id(),
+        common::agent().identity(),
+        GrantLevel::Read,
+        vec![PathRule::new("lists/**", RuleLevel::None)],
+        false,
+    )?;
+    let page = query::items(
+        &f.reader,
+        &f.fixture.space,
+        f.request(json!({"limit":1}))?,
+        &common::agent(),
+        &grant,
+    )?;
+    let empty = QueryFixture::new(&[], false, true)?;
+    let empty_page = empty.page(empty.request(json!({"limit":1}))?)?;
+    assert_eq!(page.rows, []);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(empty_page.rows, []);
+    assert!(empty_page.next_cursor.is_none());
+    assert_eq!(page.rows, empty_page.rows);
+    assert_eq!(page.next_cursor, empty_page.next_cursor);
+    assert_eq!(page.groups, empty_page.groups);
+    assert_eq!(page.groups_omitted, empty_page.groups_omitted);
     Ok(())
 }
 
@@ -248,6 +464,33 @@ fn explicit_group_scan_reports_cap_without_partial_counts() -> TestResult {
         page.groups_omitted,
         Some(query::GroupsOmitted::ScanCapExceeded)
     );
+    let denied = Grant::new(
+        space_id(),
+        common::agent().identity(),
+        GrantLevel::Read,
+        vec![PathRule::new("lists/**", RuleLevel::None)],
+        false,
+    )?;
+    let page = query::items(
+        &f.reader,
+        &f.fixture.space,
+        f.request(json!({"group_by":{"field":"done"},"limit":100}))?,
+        &common::agent(),
+        &denied,
+    )?;
+    let empty = QueryFixture::new(&[], false, true)?;
+    let empty_page = query::items(
+        &empty.reader,
+        &empty.fixture.space,
+        empty.request(json!({"group_by":{"field":"done"},"limit":100}))?,
+        &common::agent(),
+        &denied,
+    )?;
+    assert_eq!(page.rows, empty_page.rows);
+    assert_eq!(page.next_cursor, empty_page.next_cursor);
+    assert_eq!(page.groups, Some(vec![]));
+    assert_eq!(page.groups, empty_page.groups);
+    assert_eq!(page.groups_omitted, empty_page.groups_omitted);
     Ok(())
 }
 

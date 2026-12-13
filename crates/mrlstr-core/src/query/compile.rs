@@ -1,17 +1,13 @@
 //! Snapshot schema validation and parameterized SQL compilation.
 use super::{Filter, Leaf, Op, QueryRequest, SortDir};
-use crate::{Error, Field, FieldType, document::normalize_created, index};
+use crate::{Error, Field, FieldType, Grant, crud, document::normalize_created, index};
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-};
+use std::collections::BTreeSet;
 
 pub(super) struct Schema {
     pub fields: Vec<Field>,
     pub completable: bool,
-    held: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Schema {
@@ -48,25 +44,9 @@ impl Schema {
                 secret: row.get("secret").and_then(Value::as_i64) == Some(1),
             });
         }
-        let mut held = BTreeMap::<String, BTreeSet<String>>::new();
-        for field in &fields {
-            let declared = choices(field)?;
-            if field.field_type == FieldType::Select && declared.is_some() && !field.secret {
-                let sql = "SELECT DISTINCT f.text_value AS value FROM item_fields f JOIN items i ON i.space_id=f.space_id AND i.id=f.item_id WHERE i.space_id=?1 AND i.list_id=?2 AND f.key=?3";
-                let values = index::logical_query(connection, sql, [space, list, &field.key])?;
-                held.insert(
-                    field.key.clone(),
-                    values
-                        .into_iter()
-                        .filter_map(|r| r.get("value").and_then(Value::as_str).map(str::to_owned))
-                        .collect(),
-                );
-            }
-        }
         Ok(Self {
             fields,
             completable,
-            held,
         })
     }
 
@@ -74,7 +54,7 @@ impl Schema {
         reference(&self.fields, self.completable, name).ok_or_else(|| invalid(name, op))
     }
 
-    pub fn validate_leaf(&self, leaf: &Leaf) -> Result<Reference<'_>, Error> {
+    fn validate_leaf(&self, leaf: &Leaf, snapshot: &Snapshot<'_>) -> Result<Reference<'_>, Error> {
         let reference = self.field(&leaf.field, leaf.op.name())?;
         validate_leaf(leaf, reference)?;
         if let Some(field) = reference.field
@@ -85,18 +65,41 @@ impl Schema {
                 let value = value
                     .as_str()
                     .ok_or_else(|| invalid(&leaf.field, leaf.op.name()))?;
+                if choices.contains(&value) {
+                    continue;
+                }
                 let tolerated = field.field_type == FieldType::Select
                     && matches!(leaf.op, Op::Eq | Op::In)
-                    && self
-                        .held
-                        .get(&field.key)
-                        .is_some_and(|held| held.contains(value));
-                if !(choices.contains(&value) || tolerated) {
+                    && snapshot.readable_holds(&field.key, value)?;
+                if !tolerated {
                     return Err(invalid(&leaf.field, leaf.op.name()));
                 }
             }
         }
         Ok(reference)
+    }
+}
+
+struct Snapshot<'a> {
+    connection: &'a Connection,
+    grant: &'a Grant,
+    space: &'a str,
+    list: String,
+}
+
+impl Snapshot<'_> {
+    fn readable_holds(&self, key: &str, value: &str) -> Result<bool, Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT i.path FROM item_fields f JOIN items i ON i.space_id=f.space_id AND i.id=f.item_id WHERE i.space_id=?1 AND i.list_id=?2 AND f.key=?3 AND f.text_value=?4",
+        )?;
+        let mut rows = statement.query([self.space, &self.list, key, value])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if crud::readable(self.grant, &path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -284,12 +287,13 @@ pub(super) struct Compiled {
     pub params: Vec<SqlValue>,
     pub order: Vec<Order>,
     pub group: Option<String>,
+    pub group_params: usize,
 }
 
 struct Compiler<'a> {
     schema: &'a Schema,
+    snapshot: Snapshot<'a>,
     params: Vec<SqlValue>,
-    joins: BTreeMap<String, usize>,
 }
 
 impl Compiler<'_> {
@@ -308,13 +312,6 @@ impl Compiler<'_> {
                 _ => "items.sort".into(),
             };
         }
-        let n = if let Some(n) = self.joins.get(name) {
-            *n
-        } else {
-            let n = self.joins.len();
-            self.joins.insert(name.into(), n);
-            n
-        };
         let column = if r.secret {
             "bool_value"
         } else {
@@ -325,7 +322,10 @@ impl Compiler<'_> {
                 _ => "text_value",
             }
         };
-        format!("f{n}.{column}")
+        let key = self.param(SqlValue::Text(name.into()));
+        format!(
+            "(SELECT f.{column} FROM item_fields f WHERE f.space_id=items.space_id AND f.item_id=items.id AND f.key={key})"
+        )
     }
 
     fn filter(&mut self, filter: &Filter) -> Result<String, Error> {
@@ -347,7 +347,7 @@ impl Compiler<'_> {
             }
             Filter::Not { not } => Ok(format!("NOT (coalesce({},0))", self.filter(not)?)),
             Filter::Leaf(leaf) => {
-                let r = self.schema.validate_leaf(leaf)?;
+                let r = self.schema.validate_leaf(leaf, &self.snapshot)?;
                 let col = self.column(&leaf.field, r);
                 let set = if r.secret {
                     format!("{col}=1")
@@ -497,7 +497,13 @@ pub(super) fn sql_value(value: &Value) -> Result<SqlValue, Error> {
 }
 
 impl Compiled {
-    pub fn new(schema: &Schema, request: &QueryRequest, space: &str) -> Result<Self, Error> {
+    pub fn new(
+        connection: &Connection,
+        grant: &Grant,
+        schema: &Schema,
+        request: &QueryRequest,
+        space: &str,
+    ) -> Result<Self, Error> {
         if !(1..=500).contains(&request.limit.unwrap_or(100)) {
             return Err(Error::Validation("limit must be 1 to 500".into()));
         }
@@ -509,11 +515,16 @@ impl Compiled {
         }
         let mut compiler = Compiler {
             schema,
+            snapshot: Snapshot {
+                connection,
+                grant,
+                space,
+                list: request.list.to_string(),
+            },
             params: vec![
                 SqlValue::Text(space.into()),
                 SqlValue::Text(request.list.to_string()),
             ],
-            joins: BTreeMap::new(),
         };
         let filter = request
             .filter
@@ -522,6 +533,7 @@ impl Compiled {
             .transpose()?
             .unwrap_or_else(|| "1".into());
         let mut order = Vec::new();
+        let mut group_params = compiler.params.len();
         let group = if let Some(group) = &request.group_by {
             // Group identities and counts retain full values even when ordering
             // their text components uses bounded prefixes.
@@ -530,6 +542,7 @@ impl Compiled {
             if r.created {
                 expr = format!("substr({expr},1,10)");
             }
+            group_params = compiler.params.len();
             let group_order = compiler.ordering(&group.field, group.dir, true)?;
             order.extend(group_order);
             Some(expr)
@@ -549,18 +562,13 @@ impl Compiled {
             dir: SortDir::Asc,
             text: false,
         });
-        let mut from = "items".to_owned();
-        for (name, n) in compiler.joins.clone() {
-            let p = compiler.param(SqlValue::Text(name));
-            write!(from, " LEFT JOIN item_fields f{n} ON f{n}.space_id=items.space_id AND f{n}.item_id=items.id AND f{n}.key={p}")
-                .map_err(|_| Error::Validation("could not construct query".into()))?;
-        }
         Ok(Self {
-            from,
+            from: "items".into(),
             filter: format!("items.space_id=?1 AND items.list_id=?2 AND ({filter})"),
             params: compiler.params,
             order,
             group,
+            group_params,
         })
     }
 

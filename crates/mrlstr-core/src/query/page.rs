@@ -17,7 +17,8 @@ use std::cmp::Ordering;
 /// # Errors
 /// Returns [`Error::Permission`] without a path for an unbound Grant,
 /// [`Error::NotFound`] for a missing indexed List or Space,
-/// [`Error::Validation`] for invalid requests or Cursors, and index errors.
+/// [`Error::Validation`] for invalid requests or Cursors,
+/// [`Error::Io`] when obtaining Cursor nonce entropy fails, and index errors.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "The public request is an owned API boundary for Agent clients."
@@ -33,7 +34,7 @@ pub fn items(
     let space = grant.space_id().to_string();
     reader.read(|connection| {
         let schema = Schema::load(connection, &space, &request.list.to_string())?;
-        let compiled = Compiled::new(&schema, &request, &space)?;
+        let compiled = Compiled::new(connection, grant, &schema, &request, &space)?;
         let aad = cursor::aad(&space, &request)?;
         let mut anchor = if let Some(token) = &request.cursor {
             let values = cursor::open(reader.cursor_secret(), &aad, token)?;
@@ -51,17 +52,26 @@ pub fn items(
         let mut rows = Vec::with_capacity(limit);
         let mut examined = 0;
         let mut exhausted = false;
-        while rows.len() < limit && examined < cap {
-            let remaining = (limit - rows.len()).min(cap - examined);
-            let fetched = fetch(connection, &compiled, anchor.as_deref(), remaining + 1)?;
+        // A Cursor on an empty Page would reveal that hidden Items exist.
+        while rows.len() < limit && (rows.is_empty() || examined < cap) {
+            let mut batch = (limit - rows.len()).max(100);
+            if !rows.is_empty() {
+                batch = batch.min(cap - examined);
+            }
+            let fetched = fetch(connection, &compiled, anchor.as_deref(), batch + 1)?;
             if fetched.is_empty() {
                 exhausted = true;
                 break;
             }
             let fetched_len = fetched.len();
             let mut last = None;
-            for item in fetched.into_iter().take(remaining) {
+            let mut consumed = 0;
+            for item in fetched.into_iter().take(batch) {
+                if rows.len() == limit || (!rows.is_empty() && examined >= cap) {
+                    break;
+                }
                 examined += 1;
+                consumed += 1;
                 last = Some(item.id);
                 if crud::readable(grant, &item.path)? {
                     let group_key = request
@@ -75,7 +85,7 @@ pub fn items(
             if let Some(id) = last {
                 anchor = compiled.values(connection, &id.to_string())?;
             }
-            if fetched_len <= remaining {
+            if consumed == fetched_len && fetched_len <= batch {
                 exhausted = true;
                 break;
             }
@@ -145,7 +155,11 @@ fn groups(
             "SELECT {expr} AS value,count(*) AS count FROM {} WHERE {} GROUP BY {expr}",
             compiled.from, compiled.filter
         );
-        for row in index::logical_query(connection, &sql, params_from_iter(&compiled.params))? {
+        for row in index::logical_query(
+            connection,
+            &sql,
+            params_from_iter(&compiled.params[..compiled.group_params]),
+        )? {
             let mut value = row.get("value").cloned().unwrap_or(Value::Null);
             let r = schema.field(&group.field, "group_by")?;
             if r.kind == crate::FieldType::Checkbox && !value.is_null() {
@@ -158,17 +172,32 @@ fn groups(
             counts.insert(serde_json::to_string(&value)?, (value, count));
         }
     } else {
-        let rows = fetch(connection, compiled, None, 10_001)?;
-        if rows.len() > 10_000 {
-            return Ok((None, Some(GroupsOmitted::ScanCapExceeded)));
-        }
-        for item in rows {
-            if crud::readable(grant, &item.path)? {
-                let value = oracle::group_value(&item, group);
-                let entry = counts
-                    .entry(serde_json::to_string(&value)?)
-                    .or_insert((value, 0));
-                entry.1 += 1;
+        let mut anchor = None;
+        let mut examined = 0;
+        loop {
+            let rows = fetch(connection, compiled, anchor.as_deref(), 1_000)?;
+            let fetched_len = rows.len();
+            let mut last = None;
+            for item in rows {
+                examined += 1;
+                last = Some(item.id);
+                if crud::readable(grant, &item.path)? {
+                    let value = oracle::group_value(&item, group);
+                    let entry = counts
+                        .entry(serde_json::to_string(&value)?)
+                        .or_insert((value, 0));
+                    entry.1 += 1;
+                }
+                // Omission must not reveal a wholly denied filtered set.
+                if examined > 10_000 && !counts.is_empty() {
+                    return Ok((None, Some(GroupsOmitted::ScanCapExceeded)));
+                }
+            }
+            if fetched_len < 1_000 {
+                break;
+            }
+            if let Some(id) = last {
+                anchor = compiled.values(connection, &id.to_string())?;
             }
         }
     }
@@ -188,13 +217,7 @@ fn groups(
             return oracle::scalar_cmp(av, bv, false);
         }
         let rank = choices.as_ref().map_or(Ordering::Equal, |choices| {
-            let position = |v: &Value| {
-                choices
-                    .iter()
-                    .position(|s| Some(*s) == v.as_str())
-                    .unwrap_or(choices.len())
-            };
-            position(av).cmp(&position(bv))
+            oracle::choice_rank(choices, av).cmp(&oracle::choice_rank(choices, bv))
         });
         let order = rank.then_with(|| oracle::scalar_cmp(av, bv, true));
         if group.dir == SortDir::Desc {

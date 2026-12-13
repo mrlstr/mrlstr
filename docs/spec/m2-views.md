@@ -227,8 +227,10 @@ and the Page shape are in the same file.
   `eq` and `in` on a select with declared choices accept a value the index
   holds even when it is not declared (the group list can only name values
   that exist), while Views and Item writes stay strict; the compiler checks
-  the undeclared value against the Field's distinct indexed values in the
-  same snapshot and rejects anything else.
+  the undeclared value against Items the Grant can Read in the same snapshot.
+  A value held only by denied Items fails exactly like an unknown value.
+  Custom Field references use parameterized correlated lookups, not one JOIN
+  per Field, so 64 distinct Filter leaves plus Sort and Group remain valid.
 
 ## Permissions
 
@@ -238,17 +240,26 @@ runs the compiled query inside one deferred read transaction per call (so
 refill fetches, group counts, and the Index State all come from one
 snapshot), and keeps only rows whose Item path the Grant can
 Read (ADR 0004 rules, `lists/<slug>/items/<ULID>.md`). Because gitignore-style
-rules cannot be compiled to SQL safely, it refills: fetch the next keyset
-page until `limit` readable rows or exhaustion, examining at most
-`limit * 20` rows clamped to 500..=10 000 (the `history::log` rule); if the
-cap stops a short page, `next_cursor` continues from the last examined row,
-so an Agent denied most of a List gets short pages with a Cursor, never a
-silent end. Humans hold the implicit all-paths Grant and pay nothing.
+rules cannot be compiled to SQL safely, it refills in keyset batches of at
+least 100 matches (bounded by the remaining examination allowance once an
+Item is readable), stopping consumption at `limit` readable rows or exhaustion.
+Unconsumed rows do not advance the anchor or examination count. The examination cap is
+`limit * 20` rows clamped to 500..=10 000 (the `history::log` formula), counted
+across the whole Page and enforced once the Page holds a readable Item.
+While no readable Item has been found, the scan continues through the
+filtered set so a rule-denied List is indistinguishable from an empty List:
+no rows and no Cursor. If the cap stops a short non-empty Page,
+`next_cursor` continues from the last examined Item, so an Agent denied most
+of a List gets short Pages with a Cursor, never a silent end. Humans hold
+the implicit all-paths Grant and pay nothing.
 
 Group counts: for the human Grant or a Grant whose rules are the ADR 0004
 defaults for its level, counts come from SQL `GROUP BY`. For a Grant with
-explicit path rules, counts come from a Rust scan of the filtered set with
-the same path check, capped at 10 000 rows; past the cap `groups` is absent
+explicit path rules, counts come from a Rust keyset scan in batches of 1 000
+matches with the same path check. The 10 000-row cap applies once a readable
+Item is found, counting examined Items across the whole scan. While none is
+readable it continues to exhaustion and returns empty counts, like an empty
+List. Past the cap after a readable Item is found, `groups` is absent
 and `groups_omitted` is `ScanCapExceeded` (the other value, `NotRequested`,
 means no `group_by`). Counts never include denied Items.
 
@@ -450,16 +461,28 @@ and cursors), `tests/permissions.rs`, `tests/json_schema.rs`, `tests/perf.rs`.
   `Committed`; after the rebuild commits a fresh read sees the new rows.
 - Cursor: a sealed Cursor decrypts only with the same request hash and
   process key; a tampered or replayed token is `Validation`; a refill Cursor
-  anchored on a denied Item reveals nothing when decoded as base64; a text
-  sort key longer than 256 bytes pages exactly.
+  anchored on a denied Item at the 500-row examination boundary reveals
+  neither its identity, title, nor manual Sort value when decoded as base64
+  and continues to the next readable Item; a text Sort key longer than 256
+  bytes pages exactly.
 - Index State: a failed sync leaves `Stale` with the previous rows readable;
   a dirty projection leaves `Dirty`; a clean sync leaves `Committed { head }`;
   `reconcile` rebuilds both non-committed states; a format-1 file rebuilds
   once and reads as format 2.
 - Permissions: an Agent with a rule denying half the Items gets full pages,
   a Cursor, and counts that exclude denied Items; a rule-denied List yields
-  the same result as an empty List; a Grant for another Space or Actor is
+  the same result as an empty List even beyond the examination cap, because
+  the scan continues while the Page has no readable Item; the cap applies
+  once a Page holds a readable Item. A Grant for another Space or Actor is
   `Permission` with empty path and level `none`.
+- Select tolerance: an undeclared value held only by denied Items returns the
+  identical Validation message as an unknown value, for `eq` and `in`;
+  readable-held undeclared values are accepted by both and return the Item.
+- Field references: 64 distinct `is_set` leaves with additional custom Sort
+  and checkbox Group Fields page successfully and equal the oracle.
+- Group cap: more than 10 000 wholly denied matches return the same empty
+  counts and omission state as an empty List; readable matches past the cap
+  still omit all counts with `ScanCapExceeded`.
 - Views: round trip, invalid view tolerated on read and preserved on rewrite,
   duplicate names rejected, `update_schema` blocked by a referencing View,
   `git log` shows `create_view: 1 view in <List>` with Actor and Batch
