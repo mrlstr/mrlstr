@@ -435,18 +435,27 @@ fn state_files_owner_only() -> TestResult {
             assert!(path.exists(), "{}", path.display());
             let escaped = path.to_string_lossy().replace('\'', "''");
             let script = format!(
-                "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath '{escaped}').Access | ForEach-Object {{ $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+                "$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath '{escaped}'; $ErrorActionPreference = 'Continue'; $acl.Access | ForEach-Object {{ if ($_.IdentityReference -is [System.Security.Principal.SecurityIdentifier]) {{ $_.IdentityReference.Value }} else {{ try {{ $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }} catch {{ $_.IdentityReference.Value }} }} }}"
             );
             let output = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .output()?;
             assert!(
                 output.status.success(),
-                "DACL check failed on {}",
-                path.display()
+                "DACL check failed on {}: {} {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
             let acl = String::from_utf8_lossy(&output.stdout);
-            for broad in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"] {
+            for broad in [
+                "S-1-1-0",
+                "S-1-5-32-545",
+                "S-1-5-11",
+                "Everyone",
+                "BUILTIN\\Users",
+                "NT AUTHORITY\\Authenticated Users",
+            ] {
                 assert!(
                     !acl.lines().any(|sid| sid.trim() == broad),
                     "{broad} on {}: {acl}",
