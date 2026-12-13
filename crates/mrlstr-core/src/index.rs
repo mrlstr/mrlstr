@@ -268,9 +268,10 @@ impl Index {
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?;
-            if head(&repo)?.is_none()
+            let head = head(&repo)?;
+            if head.is_none()
                 || !matches!(self.state(id), Ok(IndexState::Committed { .. }))
-                || saved != Some((INDEX_FORMAT, head(&repo)?.map(|oid| oid.to_string())))
+                || saved != Some((INDEX_FORMAT, head.map(|oid| oid.to_string())))
                 || external_state(&repo)?.0
                 || old_location.as_ref() != Some(&location)
             {
@@ -295,7 +296,7 @@ impl Index {
         rand::rngs::SysRng
             .try_fill_bytes(&mut cursor_secret)
             .map_err(|error| {
-                std::io::Error::other(format!("Cursor entropy unavailable: {error}"))
+                std::io::Error::other(format!("cannot obtain Cursor entropy: {error}"))
             })?;
         let mut connection = Connection::open(&path)?;
         connection.busy_timeout(Duration::from_secs(5))?;

@@ -469,6 +469,9 @@ Items inside the same transaction.
 On open compare recorded `meta.head_oid` to HEAD; a mismatch, missing database,
 dirty or stale state, or index-format mismatch rebuilds. A clean worktree uses committed bytes;
 a dirty worktree rebuild may index current files and must report that state.
+On an unborn branch, a lone `_space.toml` is the Space's bootstrap identity and
+is projected as `Committed { head: None }`, not a dirty edit; any other managed
+file on an unborn branch is still dirty.
 Coordinate with watcher generations so a concurrent file edit causes retry;
 matching HEAD alone does not prove an externally edited worktree is unchanged.
 

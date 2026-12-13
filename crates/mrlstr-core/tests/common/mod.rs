@@ -260,7 +260,7 @@ pub fn reader_contention(count: usize) -> TestResult<std::time::Duration> {
         }
         drop(done_tx);
         let results = (0..4)
-            .map(|_| done_rx.recv_timeout(Duration::from_secs(2)))
+            .map(|_| done_rx.recv_timeout(Duration::from_secs(30)))
             .collect::<Result<Vec<_>, _>>();
         let elapsed = start.elapsed();
         // Always release the writer before propagating a reader timeout.

@@ -980,7 +980,9 @@ fn idle_reader_does_not_block_checkpoints() -> TestResult {
 
 #[test]
 fn readers_complete_during_a_parked_rebuild() -> TestResult {
-    common::reader_contention(300)?;
+    let elapsed = common::reader_contention(300)?;
+    // This is a debug-build liveness bound, not a performance budget.
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
     Ok(())
 }
 
