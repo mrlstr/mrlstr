@@ -368,16 +368,15 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
         // revoked Agent's token, or a revoked token of a live Agent, pass.
         connection
             .query_row(
-                "SELECT t.secret_hash, t.last_used, a.id, a.name
+                "SELECT t.secret_hash, a.id, a.name
                  FROM tokens t JOIN agents a ON a.id = t.agent_id
                  WHERE t.id = ?1 AND t.revoked_at IS NULL AND a.revoked_at IS NULL",
                 [parsed.id],
                 |row| {
                     Ok(TokenRow {
                         secret_hash: Zeroizing::new(row.get(0)?),
-                        last_used: row.get(1)?,
-                        agent_id: row.get(2)?,
-                        name: row.get(3)?,
+                        agent_id: row.get(1)?,
+                        name: row.get(2)?,
                     })
                 },
             )
@@ -393,7 +392,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
         let connection = agents.connection();
         let grants = grants_of(&connection, agent_id)?;
         // Activity metadata is best-effort and must not reject a verified token.
-        let _ = touch_last_used(&connection, parsed.id, row.last_used.as_deref());
+        let _ = touch_last_used(&connection, parsed.id);
         Arc::new(AgentSession {
             actor: Actor::Agent {
                 id: agent_id,
@@ -432,22 +431,21 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
 
 struct TokenRow {
     secret_hash: Zeroizing<String>,
-    last_used: Option<String>,
     agent_id: String,
     name: String,
 }
 
-fn touch_last_used(connection: &Connection, id: &str, last: Option<&str>) -> Result<(), Error> {
+fn touch_last_used(connection: &Connection, id: &str) -> Result<(), Error> {
     let now = Timestamp::now();
-    let stale = last
-        .and_then(|value| value.parse::<Timestamp>().ok())
-        .is_none_or(|last| now.duration_since(last) >= LAST_USED_GRANULARITY);
-    if stale {
-        connection.execute(
-            "UPDATE tokens SET last_used = ?1 WHERE id = ?2",
-            params![now.to_string(), id],
-        )?;
-    }
+    let cutoff = now
+        .checked_sub(LAST_USED_GRANULARITY)
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    // Fixed-width UTC fractions preserve chronological order in SQLite TEXT comparisons.
+    connection.execute(
+        "UPDATE tokens SET last_used = ?1 WHERE id = ?2
+         AND (last_used IS NULL OR last_used < ?3)",
+        params![format!("{now:.9}"), id, format!("{cutoff:.9}")],
+    )?;
     Ok(())
 }
 
@@ -662,7 +660,7 @@ impl Agents {
             params![
                 generated.id,
                 agent_id.to_string(),
-                generated.secret_hash,
+                generated.secret_hash.as_str(),
                 now
             ],
         )?;
@@ -696,14 +694,7 @@ impl Agents {
             let id = agent.to_string();
             let mut connection = self.connection();
             let transaction = connection.transaction()?;
-            let revoked = transaction
-                .query_row(
-                    "SELECT revoked_at FROM agents WHERE id = ?1",
-                    [&id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound)?;
+            let revoked = agent_revoked_at(&transaction, &id)?;
             if revoked.is_some() {
                 return Ok(());
             }
@@ -748,14 +739,7 @@ impl Agents {
         {
             let mut connection = self.connection();
             let transaction = connection.transaction()?;
-            let revoked = transaction
-                .query_row(
-                    "SELECT revoked_at FROM agents WHERE id = ?1",
-                    [agent.to_string()],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .ok_or(Error::NotFound)?;
+            let revoked = agent_revoked_at(&transaction, &agent.to_string())?;
             if revoked.is_some() {
                 return Err(Error::Validation("agent is revoked".into()));
             }
@@ -995,6 +979,14 @@ fn parse_time(value: &str) -> Result<Timestamp, Error> {
     value
         .parse()
         .map_err(|_| Error::Validation("stored timestamp is invalid".into()))
+}
+
+fn agent_revoked_at(tx: &Transaction<'_>, id: &str) -> Result<Option<String>, Error> {
+    tx.query_row("SELECT revoked_at FROM agents WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .optional()?
+    .ok_or(Error::NotFound)
 }
 
 fn insert_grants(

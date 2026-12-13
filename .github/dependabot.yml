@@ -1,6 +1,5 @@
 version: 2
 updates:
-  # Review rand/getrandom bumps for Cursor OS entropy and platform support.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -9,7 +8,7 @@ updates:
       # Listed before rust: Dependabot assigns each dependency to the first
       # matching group, so these bumps arrive in their own PR (see deny.toml).
       security-review:
-        patterns: ["git2", "rmcp", "rusqlite", "argon2", "zeroize", "keyring"]
+        patterns: ["git2", "rmcp", "rusqlite", "argon2", "zeroize", "keyring", "rand", "getrandom"]
       rust:
         patterns: ["*"]
   - package-ecosystem: npm

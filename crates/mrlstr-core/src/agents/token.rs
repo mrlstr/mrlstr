@@ -55,19 +55,13 @@ pub(super) fn base32(bytes: &[u8]) -> Zeroizing<String> {
 pub(super) struct Generated {
     pub(super) id: String,
     pub(super) token: Zeroizing<String>,
-    pub(super) secret_hash: String,
-}
-
-fn random_source_failed() -> Error {
-    Error::Io(std::io::Error::other(
-        "operating system random source failed",
-    ))
+    pub(super) secret_hash: Zeroizing<String>,
 }
 
 fn fill(buffer: &mut [u8]) -> Result<(), Error> {
     SysRng
         .try_fill_bytes(buffer)
-        .map_err(|_| random_source_failed())
+        .map_err(|source| Error::Io(std::io::Error::other(source)))
 }
 
 /// Generate a token from the OS CSPRNG and hash its secret.
@@ -122,21 +116,22 @@ pub(super) fn digest(presented: &str) -> [u8; 32] {
 
 fn argon2() -> Result<Argon2<'static>, Error> {
     let params = Params::new(M_COST, T_COST, P_COST, None)
-        .map_err(|_| Error::Io(std::io::Error::other("invalid argon2id parameters")))?;
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-fn hash(secret: &str) -> Result<String, Error> {
+fn hash(secret: &str) -> Result<Zeroizing<String>, Error> {
     let mut salt = [0_u8; SALT_BYTES];
     fill(&mut salt)?;
     let hash = argon2()?
         .hash_password_with_salt(secret.as_bytes(), &salt)
-        .map_err(|_| Error::Io(std::io::Error::other("argon2id hashing failed")))?;
-    Ok(hash.to_string())
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    Ok(Zeroizing::new(hash.to_string()))
 }
 
 /// One argon2id verification; the comparison inside is constant time.
 pub(super) fn verify(secret: &str, stored: &str) -> bool {
+    // Verification failures become NotPaired without a source to avoid disclosing details.
     let Ok(parsed) = PasswordHash::new(stored) else {
         return false;
     };

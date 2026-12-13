@@ -640,6 +640,61 @@ fn revoked_agent_mutations_are_idempotent_or_refused() -> TestResult {
 }
 
 #[test]
+fn concurrent_cold_authentication_throttles_last_used_writes() -> TestResult {
+    let setup = setup(0)?;
+    let agents = setup.agents()?;
+    let issued = agents.create(input("Scout"), &[], &setup.human())?;
+    let other = setup.agents()?;
+    let connection = setup.second_connection()?;
+    connection.execute_batch(
+        "CREATE TABLE activity_writes (count INTEGER NOT NULL);
+         INSERT INTO activity_writes VALUES (0);
+         CREATE TRIGGER count_activity AFTER UPDATE OF last_used ON tokens
+         BEGIN UPDATE activity_writes SET count = count + 1; END;",
+    )?;
+    let barrier = std::sync::Barrier::new(2);
+    // Separate caches guarantee both verifications stay cold regardless of scheduling.
+    std::thread::scope(|scope| {
+        for store in [&agents, &other] {
+            scope.spawn(|| {
+                barrier.wait();
+                assert!(authenticate(store, issued.expose()).is_ok());
+            });
+        }
+    });
+    let writes = || -> TestResult<i64> {
+        Ok(connection.query_row("SELECT count FROM activity_writes", [], |row| row.get(0))?)
+    };
+    assert_eq!(agents.counters(), (0, 1, 1));
+    assert_eq!(other.counters(), (0, 1, 1));
+    assert_eq!(writes()?, 1);
+    let first: String =
+        connection.query_row("SELECT last_used FROM tokens", [], |row| row.get(0))?;
+    assert_eq!(first.len(), 30);
+    assert!(first.ends_with('Z'));
+
+    for (age, expected_writes) in [(30, 0), (90, 1)] {
+        let previous = format!(
+            "{:.9}",
+            jiff::Timestamp::now().checked_sub(jiff::SignedDuration::from_secs(age))?
+        );
+        connection.execute("UPDATE tokens SET last_used = ?1", [&previous])?;
+        let before = writes()?;
+        agents.clear_cache();
+        authenticate(&agents, issued.expose())?;
+        let after: String =
+            connection.query_row("SELECT last_used FROM tokens", [], |row| row.get(0))?;
+        assert_eq!(writes()? - before, expected_writes);
+        if expected_writes == 0 {
+            assert_eq!(after, previous);
+        } else {
+            assert!(after > previous);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn last_used_write_failure_does_not_fail_authentication() -> TestResult {
     let setup = setup(0)?;
     let agents = setup.agents()?;
