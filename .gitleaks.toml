@@ -10,3 +10,12 @@ useDefault = true
 description = "ULID identifiers"
 regexTarget = "secret"
 regexes = ['''^[0-7][0-9A-HJKMNP-TV-Z]{25}$''']
+
+# Agent Tokens: a fixed prefix, a 26-character id, and a 52-character secret
+# in lowercase RFC 4648 base32. Tests generate tokens at run time, so no
+# literal token belongs anywhere in the tree.
+[[rules]]
+id = "mrlstr-agent-token"
+description = "Mr. Lister Agent Token"
+regex = '''mrl_[a-z2-7]{26}_[a-z2-7]{52}'''
+keywords = ["mrl_"]

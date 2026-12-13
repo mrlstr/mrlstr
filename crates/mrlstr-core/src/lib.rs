@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actor;
+pub mod agents;
 pub mod commit;
 pub mod context;
 mod crud;
@@ -30,13 +31,17 @@ pub mod space;
 pub mod subject;
 
 pub use actor::{Actor, ActorId, ActorKind, Clock};
+pub use agents::{
+    AgentInput, AgentSession, AgentSummary, Agents, AuditEvent, GrantChoice, IssuedToken,
+    authenticate,
+};
 pub use commit::{
     Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,
 };
 pub use context::{ContextEntry, ContextKey};
 pub use document::{ContextEntryDocument, FieldValue, ItemDocument};
 pub use domain::{GrantLevel, Kind};
-pub use error::Error;
+pub use error::{Error, PairingFailure};
 pub use format::FormatState;
 pub use history::{
     HistoryAuthor, HistoryEntry, HistoryOptions, HistoryPage, HistoryQuery, UndoResult, log,

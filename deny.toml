@@ -18,6 +18,15 @@ exceptions = [
   { crate = "xxhash-rust@0.8.21", allow = ["BSL-1.0"] },
 ]
 
+# Review on bump: these crates sit on the permission, token, or storage
+# boundary, so a version change gets a human read of the changelog and diff
+# before merge, in its own Dependabot PR (group security-review):
+#   git2      Space repositories and Commits
+#   rmcp      MCP protocol surface
+#   rusqlite  grants.db and the index
+#   argon2    Agent Token hashing
+#   zeroize   secret buffer clearing
+#   keyring   stdio bridge token storage (arrives with M3 T12)
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

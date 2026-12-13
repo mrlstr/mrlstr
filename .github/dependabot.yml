@@ -6,6 +6,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Listed before rust: Dependabot assigns each dependency to the first
+      # matching group, so these bumps arrive in their own PR (see deny.toml).
+      security-review:
+        patterns: ["git2", "rmcp", "rusqlite", "argon2", "zeroize", "keyring"]
       rust:
         patterns: ["*"]
   - package-ecosystem: npm

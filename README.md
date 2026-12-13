@@ -19,6 +19,9 @@ Secret envelopes are reserved only;
 encryption and non-Checklist `done` opt-in are not implemented.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
+The core `agents` module stores Agents, Grants, Paused, and Audit Events in
+the Profile's private `grants.db` and verifies argon2id-hashed Agent Tokens;
+no server or pairing flow uses it yet.
 No authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
@@ -51,6 +54,10 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
 - `mrlstr-core::watcher`: native debounced Space/HEAD observation, external-change
   reports, and joined shutdown; never commits. Call `Index::after_write` under
   the shared index mutex to suppress redundant core-write projections.
+- `mrlstr-core::agents`: `~/.mrlstr/<profile>/grants.db` (WAL, owner-only on
+  Unix): Agents, Agent Tokens stored as argon2id hashes, Space-level Grants,
+  Paused, the port setting, and a 10,000-row Audit Event ring, plus
+  `authenticate` with a ten-minute verification cache. Mutations need a human Actor.
 - `crates/mrlstr-core::history`: Commit log with Read filtering, revert Commit,
   undo Batch across Spaces, and restore List by ULID, all through the Writer.
 

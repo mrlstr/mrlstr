@@ -1,5 +1,7 @@
 //! Typed core failures, including the forward-format write barrier.
 
+use std::{fmt, time::Duration};
+
 use ulid::Ulid;
 
 use crate::{Oid, RuleLevel, commit::Batch};
@@ -97,6 +99,24 @@ pub enum Error {
     /// A logical index value could not be encoded.
     #[error("index JSON failed: {0}")]
     IndexJson(#[from] serde_json::Error),
+    /// The presented Agent Token is missing, malformed, unknown, or revoked.
+    #[error("not paired")]
+    NotPaired,
+    /// The Profile is Paused; every Agent call is refused.
+    #[error("paused")]
+    Paused,
+    /// A fixed limit was exceeded; retry after the delay.
+    #[error("rate limited; retry after {retry_after:?}")]
+    RateLimited {
+        /// How long the caller should wait before retrying.
+        retry_after: Duration,
+    },
+    /// A Pairing Request cannot proceed.
+    #[error("pairing failed: {reason}")]
+    Pairing {
+        /// Why the Pairing Request cannot proceed.
+        reason: PairingFailure,
+    },
     /// An authoritative file could not be projected; the previous index is intact.
     #[error("cannot index {path}: {source}")]
     IndexParse {
@@ -106,4 +126,36 @@ pub enum Error {
         #[source]
         source: Box<Self>,
     },
+}
+
+/// Why a Pairing Request cannot proceed.
+///
+/// `Expired` also covers unknown, denied, and completed requests, so those
+/// cannot be told apart by a caller probing request ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingFailure {
+    /// The request is unknown, denied, expired, or already completed.
+    Expired,
+    /// Too many wrong Pairing Codes; the request is locked.
+    Locked,
+    /// The Pairing Code is wrong; `attempts_left` more tries remain.
+    WrongCode {
+        /// Remaining attempts before the request locks.
+        attempts_left: u8,
+    },
+    /// A human has not approved the request yet.
+    NotApproved,
+}
+
+impl fmt::Display for PairingFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Expired => formatter.write_str("request expired"),
+            Self::Locked => formatter.write_str("request locked"),
+            Self::WrongCode { attempts_left } => {
+                write!(formatter, "wrong code, {attempts_left} attempts left")
+            }
+            Self::NotApproved => formatter.write_str("request not approved"),
+        }
+    }
 }
