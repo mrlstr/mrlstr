@@ -426,6 +426,8 @@ fn state_files_owner_only() -> TestResult {
     }
     #[cfg(windows)]
     {
+        // icacls needs no PowerShell module (Get-Acl fails to load on some
+        // runner images) and matches by SID, so it is language-neutral.
         for path in [
             setup.state.path(),
             db.as_path(),
@@ -433,32 +435,23 @@ fn state_files_owner_only() -> TestResult {
             Path::new(&shm),
         ] {
             assert!(path.exists(), "{}", path.display());
-            let escaped = path.to_string_lossy().replace('\'', "''");
-            let script = format!(
-                "$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath '{escaped}'; $ErrorActionPreference = 'Continue'; $acl.Access | ForEach-Object {{ if ($_.IdentityReference -is [System.Security.Principal.SecurityIdentifier]) {{ $_.IdentityReference.Value }} else {{ try {{ $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }} catch {{ $_.IdentityReference.Value }} }} }}"
-            );
-            let output = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .output()?;
-            assert!(
-                output.status.success(),
-                "DACL check failed on {}: {} {}",
-                path.display(),
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let acl = String::from_utf8_lossy(&output.stdout);
-            for broad in [
-                "S-1-1-0",
-                "S-1-5-32-545",
-                "S-1-5-11",
-                "Everyone",
-                "BUILTIN\\Users",
-                "NT AUTHORITY\\Authenticated Users",
-            ] {
+            for broad in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"] {
+                let output = std::process::Command::new("icacls.exe")
+                    .arg(path)
+                    .arg("/findsid")
+                    .arg(format!("*{broad}"))
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
                 assert!(
-                    !acl.lines().any(|sid| sid.trim() == broad),
-                    "{broad} on {}: {acl}",
+                    output.status.success() && stdout.contains("Failed processing 0 files"),
+                    "DACL check failed on {}: {} {stdout} {}",
+                    path.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    !stdout.contains("SID Found"),
+                    "{broad} on {}: {stdout}",
                     path.display()
                 );
             }
