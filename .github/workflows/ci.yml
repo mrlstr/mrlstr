@@ -48,7 +48,7 @@ jobs:
           $format = git rev-parse --show-object-format
           if ($LASTEXITCODE -ne 0 -or $format -ne "sha256") { throw "Expected SHA-256 checkout" }
       - name: Install verification tools
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
       - run: cargo fmt --all --check
