@@ -1,7 +1,7 @@
 name: DCO
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -16,18 +16,16 @@ jobs:
     name: DCO
     runs-on: ubuntu-24.04
     steps:
-      # pull_request_target runs the base branch's workflow and checks out the
-      # base branch, so the script below is the trusted copy on main. The pull
-      # request's commits are fetched for their metadata only and nothing from
-      # them is checked out or executed.
+      # pull_request, not pull_request_target: GitHub blocks pull_request_target
+      # on public repositories by default (startup failure), and this check
+      # needs no secrets. The script therefore comes from the pull request;
+      # a change to it or to this file is visible in the diff a reviewer reads.
       # checkout v6 and later can fetch SHA-256 repositories.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Fetch pull request commits
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          # Check out the PR head, not the merge ref, so the range base..head is exactly the PR's own commits.
+          ref: ${{ github.event.pull_request.head.sha }}
       - name: Check sign-off on pull request commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
