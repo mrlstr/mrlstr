@@ -30,7 +30,7 @@ A named, typed value available on the **Items** in a **List**.
 A **Field** whose values are kept encrypted inside the **Space**'s own files, so they stay private even in history, and are hidden from **Agents** unless they hold **Reveal**.
 
 **View**:
-A saved presentation of a **List**, including filtering, ordering, and grouping.
+A saved presentation of a **List**: a named **Filter**, **Sort**, optional **Group**, and layout **Kind**, kept in the **List**'s own files.
 
 **List Template**:
 A named preset of **Kind**, **Fields**, **Views**, and optional **Commit Template** used to create a new **List**.
@@ -77,7 +77,23 @@ The chronological history of attributed **Batches** and changes.
 _Avoid_: Git log (in product copy)
 
 **Filter**:
-An expression selecting **Items** by their values.
+An expression selecting **Items** by their values. Shared by **Views** and **Agent** queries.
+
+**Sort**:
+The order a query or **View** places **Items** in: up to a few **Fields** with a direction each, always made total by the **List**'s manual order and **Item** identity.
+
+**Group**:
+One **Field** whose values partition a query or **View** into labelled sections with counts, such as kanban columns. An **Item** without a value falls into the last group.
+
+**Page**:
+One bounded slice of a query's **Items**, with its **Group** counts, its **Index State**, and a **Cursor** when more follow.
+
+**Cursor**:
+An opaque continuation token that resumes a query at the next **Page**. Valid only for the query that produced it.
+_Avoid_: Offset, page number
+
+**Index State**:
+What the index is showing for a **Space**: committed (the files at a known **Commit**), dirty (uncommitted external edits on disk), or stale (an update failed and a rebuild is pending). A state to display, never an error.
 
 **Backups and Devices**:
 The optional encrypted transfer of selected **Spaces** between machines.
