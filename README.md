@@ -23,8 +23,10 @@ No authentication, pairing, sync, or
 production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
-The disposable SQLite index supports transactional incremental synchronization,
-rebuilds, dirty-worktree reporting, and presence-only Secret Fields.
+The disposable format-2 SQLite index supports transactional incremental
+synchronization, rebuilds, three-valued Index State, and presence-only Secret
+Fields. ReaderFactory opens independent IndexReader handles without taking the
+writer mutex; each call reads one snapshot and idle readers hold no transaction.
 Core Context Entries support shared Read, persisted TTL, and bounded writes.
 
 ## Layout and profiles
@@ -41,7 +43,8 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
 - `docs/adr`: architectural decisions.
 - Profile data: `~/MrLister/<profile>/`; private state: `~/.mrlstr/<profile>/`.
   The profile manifest is not a parent repository. Each space is independent.
-- `mrlstr-core::index`: fixed-schema EAV projections in private Profile state;
+- `mrlstr-core::index`: format-2 EAV projections, Index State, `ReaderFactory`,
+  and `IndexReader` in private Profile state;
   call `Index::after_write` or `sync_space` after each published Commit. Indexed
   reads are trusted storage APIs, not Agent-facing authorization shortcuts.
 - `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
@@ -81,7 +84,8 @@ Cargo or pnpm dependencies from SHA-256 repositories.
 ### Performance
 
 The ignored release gates exercise public core writes plus SQLite projection:
-10,000 Item inserts in < 3 s, and one Item edit in < 20 ms. Run them explicitly;
+10,000 Item inserts in < 3 s, one Item edit in < 20 ms, reader opening in < 5 ms,
+and four readers completing during a parked 10,000-Item rebuild in < 2 s. Run them explicitly;
 the normal correctness suite skips them:
 
 ```text

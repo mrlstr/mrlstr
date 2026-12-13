@@ -1,5 +1,6 @@
 version: 2
 updates:
+  # Review rand/getrandom bumps for Cursor OS entropy and platform support.
   - package-ecosystem: cargo
     directory: /
     schedule:

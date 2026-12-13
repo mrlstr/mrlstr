@@ -111,3 +111,40 @@ fn single_edit_commit() -> TestResult {
     measure("single_edit_commit", best, Duration::from_millis(20));
     Ok(())
 }
+
+#[test]
+#[ignore = "release-only performance gate; run with --release --run-ignored all"]
+fn reader_open_under_5ms() -> TestResult {
+    if cfg!(debug_assertions) {
+        return Err("run this performance gate with --release".into());
+    }
+    let state = tempfile::tempdir()?;
+    let index = Index::open_path(&state.path().join("index.sqlite"))?;
+    let factory = index.reader_factory();
+    let mut best = Duration::MAX;
+    for run in 0..=5 {
+        let start = Instant::now();
+        let reader = factory.open()?;
+        let elapsed = start.elapsed();
+        assert_eq!(reader.spaces()?.len(), 0);
+        if run > 0 {
+            best = best.min(elapsed);
+        }
+    }
+    measure("reader_open_under_5ms", best, Duration::from_millis(5));
+    Ok(())
+}
+
+#[test]
+#[ignore = "release-only performance gate; run with --release --run-ignored all"]
+fn readers_during_10k_rebuild() -> TestResult {
+    if cfg!(debug_assertions) {
+        return Err("run this performance gate with --release".into());
+    }
+    measure(
+        "readers_during_10k_rebuild",
+        common::reader_contention(10_000)?,
+        Duration::from_secs(2),
+    );
+    Ok(())
+}

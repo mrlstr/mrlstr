@@ -177,7 +177,7 @@ later milestone.
 |---|---|---|---|
 | S | Fake update server or tampered package | Tauri updater signatures; signing key generated offline; public key in the repository | M2 gate |
 | T | Unsigned platform binaries | macOS notarization and Windows signing before any build leaves the maintainer's machine | M2 gate, M3 done criteria |
-| T | Supply chain compromise | SHA-pinned Actions, build provenance attestation, SBOM, `cargo deny`, review on bump for `argon2`, `zeroize`, `rmcp`, `keyring` | M0 shipped (S1), M3 T2 (review list) |
+| T | Supply chain compromise | SHA-pinned Actions, build provenance attestation, SBOM, `cargo deny`, review on bump for `argon2`, `zeroize`, `rmcp`, `keyring`, `rand`, `getrandom` | M0 shipped (S1), M3 T2 (review list) |
 | D | Rollback to a vulnerable version | updater refuses versions older than installed | M2 gate |
 
 ## Verified in tests
@@ -255,6 +255,16 @@ M1 pattern (release only, 3x multiplier in CI, no time assertions on Windows).
   a permissive state root but cannot prevent a later ACL change.
 - **Index reads are trusted.** Any future Agent-facing use of the index must
   add a Grant filter in core first (M2).
+
+## Cursor entropy dependency provenance
+
+Index reader configuration uses rand 0.10 (Rust Rand project,
+https://github.com/rust-random/rand, MIT OR Apache-2.0) from crates.io with
+Cargo.lock checksums. SysRng fills the 32-byte process-local Cursor secret from
+OS entropy through getrandom 0.4. Entropy failure aborts open with an I/O error;
+Debug redacts the secret and it is never persisted. Review rand and getrandom
+bumps for OS entropy behavior and supported platforms; deny.toml and Dependabot
+carry the same review note. Cursor sealing itself belongs to #41.
 
 ## Reporting
 

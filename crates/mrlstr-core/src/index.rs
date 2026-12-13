@@ -7,11 +7,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use git2::{ObjectFormat, ObjectType, Repository, Status, StatusOptions};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rand::TryRng as _;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -21,7 +25,7 @@ use crate::{
 };
 
 /// Disposable SQLite schema version; unrelated to the authoritative file format.
-pub const INDEX_FORMAT: u32 = 1;
+pub const INDEX_FORMAT: u32 = 2;
 const SCHEMA: &str = include_str!("index/schema.sql");
 const TABLES: [&str; 7] = [
     "spaces",
@@ -85,8 +89,10 @@ pub struct IndexedItem {
     pub done: Option<bool>,
     /// Fractional ordering key.
     pub sort: String,
-    /// Canonical RFC 3339 creation time.
+    /// Item's own RFC 3339 creation time spelling.
     pub created: String,
+    /// Creation time normalized to exactly nine fractional digits in UTC.
+    pub created_instant: String,
     /// Markdown notes.
     pub body: String,
     /// Custom values and optional parent, with presence-only Secret Fields.
@@ -97,20 +103,109 @@ pub struct IndexedItem {
     pub blob_oid: Oid,
 }
 
+/// What the index is showing for a Space, not an error condition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IndexState {
+    /// Files at a known Commit, or an unborn branch without a Commit.
+    Committed {
+        /// Indexed SHA-256 HEAD, absent for an unborn branch.
+        head: Option<Oid>,
+    },
+    /// Current files contain uncommitted external edits.
+    Dirty,
+    /// An update failed; earlier complete rows remain readable.
+    Stale,
+}
+
+/// Cloneable reader configuration that never acquires the writer mutex.
+///
+/// Take this once while the writer is available, then open independent readers.
+/// This handle is `Clone + Send + Sync`; pool size belongs to the client.
+#[derive(Clone)]
+pub struct ReaderFactory {
+    path: PathBuf,
+    format: u32,
+    cursor_secret: Arc<[u8; 32]>,
+}
+
+impl std::fmt::Debug for ReaderFactory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReaderFactory")
+            .field("path", &self.path)
+            .field("format", &self.format)
+            .field("cursor_secret", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ReaderFactory {
+    /// Open an independent read-only WAL connection without touching the writer.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] on SQLite failures or [`Error::Validation`]
+    /// when the file's format differs from the expected format.
+    pub fn open(&self) -> Result<IndexReader, Error> {
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found != self.format {
+            return Err(Error::Validation(format!(
+                "index format {found}, expected {}",
+                self.format
+            )));
+        }
+        Ok(IndexReader {
+            connection,
+            factory: self.clone(),
+        })
+    }
+
+    /// Process-local Cursor sealing secret; never persist or log these bytes.
+    #[doc(hidden)]
+    pub fn cursor_secret(&self) -> &[u8; 32] {
+        &self.cursor_secret
+    }
+}
+
+/// Independent read-only index handle, `Send` but not `Sync`.
+///
+/// Each read owns a deferred transaction that ends with the call. Idle handles
+/// retain no snapshot or writer lock and never rebuild. Reads are trusted
+/// storage operations; callers must apply Actor/Grant filtering.
+///
+/// ```compile_fail
+/// fn requires_sync<T: Sync>() {}
+/// requires_sync::<mrlstr_core::index::IndexReader>();
+/// ```
+#[derive(Debug)]
+pub struct IndexReader {
+    connection: Connection,
+    factory: ReaderFactory,
+}
 /// One Profile's disposable database.
 #[derive(Debug)]
 pub struct Index {
     connection: Connection,
     locations: BTreeMap<PathBuf, (String, String)>,
+    factory: ReaderFactory,
 }
 
 impl Index {
+    /// Take cloneable reader configuration once, without retaining a writer lock.
+    pub fn reader_factory(&self) -> ReaderFactory {
+        self.factory.clone()
+    }
+
     /// Open private Profile state and reconcile every registered Space.
     ///
     /// Missing databases, schema mismatches, and stale per-Space metadata are
     /// rebuilt before this returns, and rows of Spaces no longer registered in
-    /// the Profile are removed. Dirty state is observable through
-    /// [`Self::sync_space`], which rechecks files even when HEAD is unchanged.
+    /// the Profile are removed. Dirty state is observable through [`Self::state`];
+    /// [`Self::sync_space`] rechecks files even when HEAD is unchanged.
     ///
     /// # Errors
     /// Returns filesystem errors if the private state directory cannot be
@@ -173,7 +268,9 @@ impl Index {
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?;
-            if saved != Some((INDEX_FORMAT, head(&repo)?.map(|oid| oid.to_string())))
+            if head(&repo)?.is_none()
+                || !matches!(self.state(id), Ok(IndexState::Committed { .. }))
+                || saved != Some((INDEX_FORMAT, head(&repo)?.map(|oid| oid.to_string())))
                 || external_state(&repo)?.0
                 || old_location.as_ref() != Some(&location)
             {
@@ -190,9 +287,17 @@ impl Index {
     ///
     /// # Errors
     /// Returns [`Error::Index`] if the database cannot be opened, configured,
-    /// or have its schema replaced.
+    /// or have its schema replaced; [`Error::Io`] for path resolution or OS
+    /// entropy failures.
     pub fn open_path(path: &Path) -> Result<Self, Error> {
-        let mut connection = Connection::open(path)?;
+        let path = std::path::absolute(path)?;
+        let mut cursor_secret = [0; 32];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut cursor_secret)
+            .map_err(|error| {
+                std::io::Error::other(format!("Cursor entropy unavailable: {error}"))
+            })?;
+        let mut connection = Connection::open(&path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // A future disposable schema may have different dependency ordering.
@@ -217,6 +322,11 @@ impl Index {
         Ok(Self {
             connection,
             locations: BTreeMap::new(),
+            factory: ReaderFactory {
+                path,
+                format: INDEX_FORMAT,
+                cursor_secret: Arc::new(cursor_secret),
+            },
         })
     }
 
@@ -291,7 +401,7 @@ impl Index {
                 // be stale relative to HEAD. If even this update fails, the
                 // original error is the one worth reporting.
                 let _ = self.connection.execute(
-                    "UPDATE meta SET head_oid=NULL WHERE space_id=?1",
+                    "UPDATE meta SET head_oid=NULL, state='stale' WHERE space_id=?1",
                     [id.to_string()],
                 );
             })
@@ -314,10 +424,13 @@ impl Index {
             let captured = head(&repository)?;
             let (dirty, external_changes) = external_state(&repository)?;
             let saved = saved_head(&tx, id)?;
-            let same = saved == Some((INDEX_FORMAT, captured.map(|oid| oid.to_string())));
+            let committed = matches!(state(&tx, id), Ok(IndexState::Committed { .. }));
+            let same = captured.is_some()
+                && committed
+                && saved == Some((INDEX_FORMAT, captured.map(|oid| oid.to_string())));
             let mode = if !force && !dirty && same {
                 SyncMode::NoOp
-            } else if !force && !dirty {
+            } else if !force && !dirty && committed {
                 incremental_mode(&repository, saved, captured)?
             } else {
                 SyncMode::Rebuild
@@ -352,9 +465,9 @@ impl Index {
                 captured.map(|oid| oid.to_string())
             };
             tx.execute(
-                "INSERT INTO meta(space_id, format, head_oid) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(space_id) DO UPDATE SET format=excluded.format, head_oid=excluded.head_oid",
-                params![id.to_string(), INDEX_FORMAT, indexed_head],
+                "INSERT INTO meta(space_id, format, head_oid, state) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(space_id) DO UPDATE SET format=excluded.format, head_oid=excluded.head_oid, state=excluded.state",
+                params![id.to_string(), INDEX_FORMAT, indexed_head, if dirty { "dirty" } else { "committed" }],
             )?;
             on_walked();
             if head(&repository)? != captured {
@@ -362,7 +475,8 @@ impl Index {
             }
             let current_state = external_state(&repository)?;
             if current_state != (dirty, external_changes.clone())
-                || (dirty && source != Source::capture(&repository, space, captured, true)?)
+                || ((dirty || captured.is_none())
+                    && source != Source::capture(&repository, space, captured, dirty)?)
                 || head(&repository)? != captured
             {
                 continue;
@@ -385,10 +499,9 @@ impl Index {
     /// Returns [`Error::Index`] for SQLite failures and [`Error::Validation`]
     /// for a row that does not hold a valid Item projection.
     pub fn items_in_list(&self, space: Ulid, list: Ulid) -> Result<Vec<IndexedItem>, Error> {
-        self.item_rows(
-            "SELECT * FROM items WHERE space_id=?1 AND list_id=?2 ORDER BY sort,id",
-            params![space.to_string(), list.to_string()],
-        )
+        read(&self.connection, |connection| {
+            items_in_list(connection, space, list)
+        })
     }
 
     /// One Space-scoped Item; cloned Spaces may share Item identities.
@@ -396,49 +509,7 @@ impl Index {
     /// # Errors
     /// As [`Self::items_in_list`].
     pub fn item(&self, space: Ulid, id: Ulid) -> Result<Option<IndexedItem>, Error> {
-        Ok(self
-            .item_rows(
-                "SELECT * FROM items WHERE space_id=?1 AND id=?2",
-                params![space.to_string(), id.to_string()],
-            )?
-            .pop())
-    }
-
-    fn item_rows(
-        &self,
-        sql: &str,
-        params: impl rusqlite::Params,
-    ) -> Result<Vec<IndexedItem>, Error> {
-        let rows = logical_query(&self.connection, sql, params)?;
-        rows.into_iter()
-            .map(|row| {
-                let text = |key: &str| {
-                    row.get(key)
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| Error::Validation(format!("invalid indexed {key}")))
-                };
-                Ok(IndexedItem {
-                    id: text("id")?
-                        .parse()
-                        .map_err(|_| Error::Validation("invalid indexed Item id".into()))?,
-                    list_id: text("list_id")?
-                        .parse()
-                        .map_err(|_| Error::Validation("invalid indexed List id".into()))?,
-                    title: text("title")?.into(),
-                    done: row
-                        .get("done")
-                        .ok_or_else(|| Error::Validation("invalid indexed done".into()))?
-                        .as_i64()
-                        .map(|value| value != 0),
-                    sort: text("sort")?.into(),
-                    created: text("created")?.into(),
-                    body: text("body")?.into(),
-                    fields_json: text("fields_json")?.into(),
-                    path: text("path")?.into(),
-                    blob_oid: Oid::parse(text("blob_oid")?)?,
-                })
-            })
-            .collect()
+        read(&self.connection, |connection| item(connection, space, id))
     }
 
     /// List rows for one Space, ordered by repository-relative path.
@@ -446,11 +517,9 @@ impl Index {
     /// # Errors
     /// Returns [`Error::Index`] for SQLite failures.
     pub fn lists_in_space(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
-        logical_query(
-            &self.connection,
-            "SELECT * FROM lists WHERE space_id=?1 ORDER BY path,id",
-            [space.to_string()],
-        )
+        read(&self.connection, |connection| {
+            lists_in_space(connection, space)
+        })
     }
 
     /// Indexed Space rows, ordered by identity.
@@ -458,7 +527,7 @@ impl Index {
     /// # Errors
     /// Returns [`Error::Index`] for SQLite failures.
     pub fn spaces(&self) -> Result<Vec<LogicalRow>, Error> {
-        logical_query(&self.connection, "SELECT * FROM spaces ORDER BY id", [])
+        read(&self.connection, spaces)
     }
 
     /// Context Entry rows including expired entries; callers apply their clock.
@@ -466,11 +535,9 @@ impl Index {
     /// # Errors
     /// Returns [`Error::Index`] for SQLite failures.
     pub fn context_entries(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
-        logical_query(
-            &self.connection,
-            "SELECT * FROM context_entries WHERE space_id=?1 ORDER BY key",
-            [space.to_string()],
-        )
+        read(&self.connection, |connection| {
+            context_entries(connection, space)
+        })
     }
 
     /// A deterministic dump of every logical column, including per-Space metadata.
@@ -481,38 +548,228 @@ impl Index {
     /// # Errors
     /// Returns [`Error::Index`] for SQLite failures.
     pub fn logical_rows(&self) -> Result<LogicalSnapshot, Error> {
-        self.read(|connection| {
-            let mut tables = BTreeMap::new();
-            for table in TABLES {
-                let statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
-                let order = (1..=statement.column_count())
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                drop(statement);
-                tables.insert(
-                    table.into(),
-                    logical_query(
-                        connection,
-                        &format!("SELECT * FROM {table} ORDER BY {order}"),
-                        [],
-                    )?,
-                );
-            }
-            Ok(LogicalSnapshot { tables })
+        read(&self.connection, logical_rows)
+    }
+
+    /// Index State for one Space, including dirty or stale projections.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unindexed Space, [`Error::Index`]
+    /// for SQLite failures, or [`Error::Validation`] for invalid metadata.
+    pub fn state(&self, space: Ulid) -> Result<IndexState, Error> {
+        read(&self.connection, |connection| state(connection, space))
+    }
+
+    #[cfg(test)]
+    fn read<T>(&self, reads: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
+        read(&self.connection, reads)
+    }
+}
+
+impl IndexReader {
+    /// Items in one Space-scoped List, ordered by sort key then Item ULID.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures and [`Error::Validation`]
+    /// for a row that does not hold a valid Item projection.
+    pub fn items_in_list(&self, space: Ulid, list: Ulid) -> Result<Vec<IndexedItem>, Error> {
+        read(&self.connection, |connection| {
+            items_in_list(connection, space, list)
         })
     }
 
-    /// Run several reads inside one deferred transaction, then roll it back.
+    /// One Space-scoped Item; cloned Spaces may share Item identities.
     ///
-    /// Single-statement reads already see one snapshot and do not need this.
-    fn read<T>(&self, reads: impl FnOnce(&Connection) -> Result<T, Error>) -> Result<T, Error> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let result = reads(&transaction);
-        transaction.rollback()?;
-        result
+    /// # Errors
+    /// As [`Self::items_in_list`].
+    pub fn item(&self, space: Ulid, id: Ulid) -> Result<Option<IndexedItem>, Error> {
+        read(&self.connection, |connection| item(connection, space, id))
+    }
+
+    /// List rows for one Space, ordered by repository-relative path.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
+    pub fn lists_in_space(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
+        read(&self.connection, |connection| {
+            lists_in_space(connection, space)
+        })
+    }
+
+    /// Indexed Space rows, ordered by identity.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
+    pub fn spaces(&self) -> Result<Vec<LogicalRow>, Error> {
+        read(&self.connection, spaces)
+    }
+
+    /// Context Entry rows including expired entries; callers apply their clock.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
+    pub fn context_entries(&self, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
+        read(&self.connection, |connection| {
+            context_entries(connection, space)
+        })
+    }
+
+    /// A deterministic dump of every logical column, including per-Space metadata.
+    ///
+    /// All tables are read from one snapshot, so a concurrent synchronization
+    /// through another handle is seen entirely or not at all.
+    ///
+    /// # Errors
+    /// Returns [`Error::Index`] for SQLite failures.
+    pub fn logical_rows(&self) -> Result<LogicalSnapshot, Error> {
+        read(&self.connection, logical_rows)
+    }
+
+    /// Index State for one Space, including dirty or stale projections.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unindexed Space, [`Error::Index`]
+    /// for SQLite failures, or [`Error::Validation`] for invalid metadata.
+    pub fn state(&self, space: Ulid) -> Result<IndexState, Error> {
+        read(&self.connection, |connection| state(connection, space))
+    }
+
+    /// Process-local Cursor sealing secret; never persist or log these bytes.
+    #[doc(hidden)]
+    pub fn cursor_secret(&self) -> &[u8; 32] {
+        self.factory.cursor_secret()
     }
 }
+
+fn items_in_list(
+    connection: &Connection,
+    space: Ulid,
+    list: Ulid,
+) -> Result<Vec<IndexedItem>, Error> {
+    item_rows(
+        connection,
+        "SELECT * FROM items WHERE space_id=?1 AND list_id=?2 ORDER BY sort,id",
+        params![space.to_string(), list.to_string()],
+    )
+}
+
+fn item(connection: &Connection, space: Ulid, id: Ulid) -> Result<Option<IndexedItem>, Error> {
+    Ok(item_rows(
+        connection,
+        "SELECT * FROM items WHERE space_id=?1 AND id=?2",
+        params![space.to_string(), id.to_string()],
+    )?
+    .pop())
+}
+
+fn item_rows(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<IndexedItem>, Error> {
+    let rows = logical_query(connection, sql, params)?;
+    rows.into_iter()
+        .map(|row| {
+            let text = |key: &str| {
+                row.get(key)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Validation(format!("invalid indexed {key}")))
+            };
+            Ok(IndexedItem {
+                id: text("id")?
+                    .parse()
+                    .map_err(|_| Error::Validation("invalid indexed Item id".into()))?,
+                list_id: text("list_id")?
+                    .parse()
+                    .map_err(|_| Error::Validation("invalid indexed List id".into()))?,
+                title: text("title")?.into(),
+                done: row
+                    .get("done")
+                    .ok_or_else(|| Error::Validation("invalid indexed done".into()))?
+                    .as_i64()
+                    .map(|value| value != 0),
+                sort: text("sort")?.into(),
+                created: text("created")?.into(),
+                created_instant: text("created_instant")?.into(),
+                body: text("body")?.into(),
+                fields_json: text("fields_json")?.into(),
+                path: text("path")?.into(),
+                blob_oid: Oid::parse(text("blob_oid")?)?,
+            })
+        })
+        .collect()
+}
+
+fn lists_in_space(connection: &Connection, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
+    logical_query(
+        connection,
+        "SELECT * FROM lists WHERE space_id=?1 ORDER BY path,id",
+        [space.to_string()],
+    )
+}
+
+fn spaces(connection: &Connection) -> Result<Vec<LogicalRow>, Error> {
+    logical_query(connection, "SELECT * FROM spaces ORDER BY id", [])
+}
+
+fn context_entries(connection: &Connection, space: Ulid) -> Result<Vec<LogicalRow>, Error> {
+    logical_query(
+        connection,
+        "SELECT * FROM context_entries WHERE space_id=?1 ORDER BY key",
+        [space.to_string()],
+    )
+}
+
+fn logical_rows(connection: &Connection) -> Result<LogicalSnapshot, Error> {
+    let mut tables = BTreeMap::new();
+    for table in TABLES {
+        let statement = connection.prepare(&format!("SELECT * FROM {table}"))?;
+        let order = (1..=statement.column_count())
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        drop(statement);
+        tables.insert(
+            table.into(),
+            logical_query(
+                connection,
+                &format!("SELECT * FROM {table} ORDER BY {order}"),
+                [],
+            )?,
+        );
+    }
+    Ok(LogicalSnapshot { tables })
+}
+
+fn read<T>(
+    connection: &Connection,
+    reads: impl FnOnce(&Connection) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let transaction = connection.unchecked_transaction()?;
+    let result = reads(&transaction);
+    transaction.rollback()?;
+    result
+}
+
+fn state(connection: &Connection, space: Ulid) -> Result<IndexState, Error> {
+    let (state, head) = connection
+        .query_row(
+            "SELECT state,head_oid FROM meta WHERE space_id=?1",
+            [space.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    match state.as_str() {
+        "committed" => Ok(IndexState::Committed {
+            head: head.as_deref().map(Oid::parse).transpose()?,
+        }),
+        "dirty" => Ok(IndexState::Dirty),
+        "stale" => Ok(IndexState::Stale),
+        _ => Err(Error::Validation("invalid Index State".into())),
+    }
+}
+
 fn logical_query(
     connection: &Connection,
     sql: &str,
@@ -611,6 +868,11 @@ fn external_state(repo: &Repository) -> Result<(bool, Vec<String>), Error> {
             }
         }
     }
+    // Before the first Commit, the manifest bootstraps Space identity rather
+    // than representing an edit to an existing tree.
+    if paths.len() == 1 && paths.contains("_space.toml") && head(repo)?.is_none() {
+        paths.clear();
+    }
     Ok((
         !paths.is_empty() || repo.state() != git2::RepositoryState::Clean,
         paths.into_iter().collect(),
@@ -677,6 +939,11 @@ impl Source {
             ignored.sort();
         } else if let Some(head) = head {
             walk_tree(repo, &repo.find_commit(head)?.tree()?, "", &mut files)?;
+        } else {
+            // An unborn tree has no content; only the Space identity is needed
+            // to represent its empty projection before the first Commit.
+            let path = crud::path(space.root(), "_space.toml")?;
+            files.insert("_space.toml".into(), Content::Current(std::fs::read(path)?));
         }
         for path in files.keys() {
             validate_path(path).map_err(|source| parse_error(path, source))?;
@@ -970,8 +1237,15 @@ fn project_list(
         let manifest = ListManifest::parse(text)?;
         let id = manifest.id.to_string();
         tx.execute(
-            "INSERT INTO lists(space_id,id,name,kind,path) VALUES (?1,?2,?3,?4,?5)",
-            params![space, id, manifest.name, enum_text(manifest.kind)?, path],
+            "INSERT INTO lists(space_id,id,name,kind,path,completable) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                space,
+                id,
+                manifest.name,
+                enum_text(manifest.kind)?,
+                path,
+                manifest.is_completable()
+            ],
         )?;
         let mut statement = tx.prepare_cached("INSERT INTO fields(space_id,list_id,key,name,type,options_json,sort,secret) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
         for field in &manifest.fields {
@@ -1027,8 +1301,8 @@ fn project_item(
         }
         // Deleting the prior path is handled before insertion. An identity at
         // another unchanged path is corruption, not an upsert to overwrite.
-        tx.prepare_cached("INSERT INTO items(id,space_id,list_id,title,done,sort,created,body,fields_json,path,blob_oid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?
-            .execute(params![id, space, list.id.to_string(), item.title, item.done, item.sort, item.created, item.body, serde_json::to_string(&fields)?, path, oid])?;
+        tx.prepare_cached("INSERT INTO items(id,space_id,list_id,title,done,sort,created,created_instant,body,fields_json,path,blob_oid) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?
+            .execute(params![id, space, list.id.to_string(), item.title, item.done, item.sort, item.created, crate::document::normalize_created(&item.created)?, item.body, serde_json::to_string(&fields)?, path, oid])?;
         let mut statement = tx.prepare_cached("INSERT INTO item_fields(space_id,item_id,key,kind,text_value,num_value,date_value,bool_value) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?;
         for field in &list.fields {
             let value = item.fields.get(&field.key);
@@ -1156,6 +1430,33 @@ mod tests {
         })?;
         assert_eq!((before, after), (0, 0));
         assert_eq!(index.spaces()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_secret_is_shared_and_debug_is_redacted() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        let index = Index::open_path(&path)?;
+        let factory = index.reader_factory();
+        let clone = factory.clone();
+        let reader = factory.open()?;
+        assert!(std::ptr::eq(factory.cursor_secret(), clone.cursor_secret()));
+        assert!(std::ptr::eq(
+            factory.cursor_secret(),
+            reader.cursor_secret()
+        ));
+        for debug in [
+            format!("{index:?}"),
+            format!("{factory:?}"),
+            format!("{reader:?}"),
+        ] {
+            assert!(debug.contains("[redacted]"));
+        }
+        let other = Index::open_path(&path)?;
+        let different = factory.cursor_secret() != other.reader_factory().cursor_secret();
+        assert!(different, "independent opens must not reuse Cursor entropy");
+        assert!(serde_json::from_str::<IndexState>(r#"{"Committed":{"head":"invalid"}}"#).is_err());
         Ok(())
     }
 }

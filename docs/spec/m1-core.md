@@ -373,6 +373,7 @@ CREATE TABLE spaces (
 CREATE TABLE lists (
   id TEXT NOT NULL, space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   name TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+  completable INTEGER NOT NULL CHECK (completable IN (0, 1)),
   PRIMARY KEY (space_id, id), UNIQUE (space_id, path)
 );
 CREATE TABLE fields (
@@ -386,7 +387,7 @@ CREATE TABLE fields (
 CREATE TABLE items (
   id TEXT NOT NULL, space_id TEXT NOT NULL, list_id TEXT NOT NULL,
   title TEXT NOT NULL, done INTEGER CHECK (done IN (0, 1)), sort TEXT NOT NULL,
-  created TEXT NOT NULL, body TEXT NOT NULL, fields_json TEXT NOT NULL,
+  created TEXT NOT NULL, created_instant TEXT NOT NULL, body TEXT NOT NULL, fields_json TEXT NOT NULL,
   path TEXT NOT NULL, blob_oid TEXT NOT NULL,
   PRIMARY KEY (space_id, id),
   FOREIGN KEY (space_id, list_id) REFERENCES lists(space_id, id) ON DELETE CASCADE,
@@ -407,18 +408,46 @@ CREATE TABLE context_entries (
 );
 CREATE TABLE meta (
   space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
-  format INTEGER NOT NULL, head_oid TEXT
+  format INTEGER NOT NULL, head_oid TEXT,
+  state TEXT NOT NULL CHECK (state IN ('committed', 'dirty', 'stale'))
 );
 ```
 
 Item and List ULIDs are unique within a Space, not across a Profile, because a
 cloned Space keeps them; a cloned Space receives a new Space ULID.
 
-Enable foreign keys. `meta` stores index format and last indexed HEAD OID per
-Space (NULL for unborn HEAD); unsupported index formats trigger rebuild, not
-Space migration. `fields_json` includes custom values and optional `parent` for
-whole-Item reads. Multiselect/relation arrays use canonical JSON in `text_value`;
-`kind` identifies the declared type. No FTS tables in M1.
+Enable foreign keys. Index format is 2. `meta` stores the format, Index State, and indexed HEAD OID
+per Space in the same transaction. `Committed { head }` means rows reflect a
+known Commit; an unborn branch is `Committed { head: None }`. Before the first
+Commit, the root manifest supplies identity for an otherwise empty projection;
+additional managed files are dirty. `Dirty` means current files include
+uncommitted external edits, and `Stale` means a failed update left the previous
+complete projection readable. Both non-committed states have NULL `head_oid`
+and trigger a rebuild on reconcile or sync, even if HEAD otherwise matches.
+A format-1 database is discarded and rebuilt once on open, not migrated as a
+Space file format.
+
+`lists.completable` is the effective flag (Checklist or opt-in).
+`items.created` retains the Item's spelling; `items.created_instant` normalizes
+it through `document::normalize_created` to RFC 3339 UTC with exactly nine
+fractional digits, so text comparison is chronological. `fields_json` includes
+custom values and optional `parent` for whole-Item reads. Multiselect/relation
+arrays use canonical JSON in `text_value`; `kind` identifies the declared type.
+No FTS tables are present.
+
+Take `Index::reader_factory` once while the writer is available. The
+`Clone + Send + Sync` `ReaderFactory` owns the database path, expected format,
+and a process-local 32-byte Cursor secret. `ReaderFactory::open` never acquires
+the writer mutex: it opens an independent read-only WAL `IndexReader`, checks
+format 2, and returns `Validation` on mismatch without rebuilding.
+`IndexReader` is `Send` but not `Sync`; clients choose their pool size.
+`items_in_list`, `item`, `lists_in_space`, `spaces`, `context_entries`,
+`logical_rows`, and `state(space)` are available on readers and on `Index`.
+Each call runs in its own deferred transaction that ends before returning.
+Readers see each sync atomically and idle handles cannot block WAL checkpoints.
+State is displayable even when rows are dirty or stale; an unindexed Space's
+state returns `NotFound`. Indexed reads remain trusted storage, not an Agent
+authorization shortcut.
 
 For a Secret Field store only presence: an `item_fields` row with `kind='secret'`,
 `bool_value` 0/1, and other value columns NULL; `fields_json` contains
@@ -435,10 +464,10 @@ Items inside the same transaction.
    replacement rows in one SQLite transaction, including per-Space `meta`.
 4. Compare HEAD OIDs again before committing the transaction. If any changed,
    roll back and retry; failed parsing leaves the previous index intact.
-5. Commit the transaction and expose dirty/external state separately.
+5. Commit the transaction with its Index State and HEAD metadata.
 
 On open compare recorded `meta.head_oid` to HEAD; a mismatch, missing database,
-or index-format mismatch rebuilds. A clean worktree uses committed bytes;
+dirty or stale state, or index-format mismatch rebuilds. A clean worktree uses committed bytes;
 a dirty worktree rebuild may index current files and must report that state.
 Coordinate with watcher generations so a concurrent file edit causes retry;
 matching HEAD alone does not prove an externally edited worktree is unchanged.
@@ -447,7 +476,8 @@ After each core Commit, update added/modified/deleted paths and the Space's
 HEAD metadata in one SQLite transaction; a changed List schema re-indexes its
 Items, and a renamed/deleted directory updates all dependent rows. If SQLite
 fails after Git publication, report the Commit as published but index stale,
-invalidate metadata, and rebuild before serving indexed reads. Git and SQLite
+mark metadata stale, and rebuild on the next synchronization. Readers can
+still display the previous complete rows with Stale Index State. Git and SQLite
 are not one atomic transaction.
 
 The watcher uses `notify`, debounces bursts (draft 100 ms), and re-indexes

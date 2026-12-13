@@ -7,7 +7,10 @@ use git2::ObjectFormat;
 use crate::Error;
 
 /// A SHA-256 Git object ID; never a 40-character SHA-1 spelling.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct Oid(String);
 
 impl Oid {
@@ -50,6 +53,14 @@ impl Oid {
     /// The hexadecimal spelling.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for Oid {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self, Error> {
+        Self::parse(&value)
     }
 }
 

@@ -283,6 +283,14 @@ fn parse_ulid(value: &str) -> Result<Ulid, Error> {
     crate::domain::parse_canonical_ulid(value)
 }
 
+/// Normalize an Item creation timestamp to nine fractional digits in UTC.
+///
+/// # Errors
+/// Returns [`Error::Validation`] for a timestamp outside the Item file format.
+pub fn normalize_created(value: &str) -> Result<String, Error> {
+    Ok(format!("{:.9}", timestamp(value)?))
+}
+
 fn timestamp(value: &str) -> Result<Timestamp, Error> {
     // Jiff also accepts extensions to RFC 3339; constrain the file format first.
     let bytes = value.as_bytes();
@@ -613,4 +621,33 @@ fn quoted(output: &mut String, value: &str) {
         }
     }
     output.push('"');
+}
+
+#[cfg(test)]
+mod instant_tests {
+    use super::*;
+
+    #[test]
+    fn normalized_instants_sort_chronologically() -> Result<(), Error> {
+        let inputs = [
+            "2026-12-12T00:00:00Z",
+            "2026-12-12T00:00:00.1Z",
+            "2026-12-12T00:00:00.000000001Z",
+        ];
+        let mut normalized = inputs
+            .map(normalize_created)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        normalized.sort();
+        assert_eq!(
+            normalized,
+            [
+                "2026-12-12T00:00:00.000000000Z",
+                "2026-12-12T00:00:00.000000001Z",
+                "2026-12-12T00:00:00.100000000Z"
+            ]
+        );
+        assert!(normalize_created("2026-12-12T00:00:00+00:00").is_err());
+        Ok(())
+    }
 }

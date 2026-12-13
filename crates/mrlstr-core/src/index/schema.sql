@@ -6,6 +6,7 @@ CREATE TABLE spaces (
 CREATE TABLE lists (
   id TEXT NOT NULL, space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
   name TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+  completable INTEGER NOT NULL CHECK (completable IN (0, 1)),
   PRIMARY KEY (space_id, id), UNIQUE (space_id, path)
 );
 CREATE TABLE fields (
@@ -19,7 +20,7 @@ CREATE TABLE fields (
 CREATE TABLE items (
   id TEXT NOT NULL, space_id TEXT NOT NULL, list_id TEXT NOT NULL,
   title TEXT NOT NULL, done INTEGER CHECK (done IN (0, 1)), sort TEXT NOT NULL,
-  created TEXT NOT NULL, body TEXT NOT NULL, fields_json TEXT NOT NULL,
+  created TEXT NOT NULL, created_instant TEXT NOT NULL, body TEXT NOT NULL, fields_json TEXT NOT NULL,
   path TEXT NOT NULL, blob_oid TEXT NOT NULL,
   PRIMARY KEY (space_id, id),
   FOREIGN KEY (space_id, list_id) REFERENCES lists(space_id, id) ON DELETE CASCADE,
@@ -40,5 +41,6 @@ CREATE TABLE context_entries (
 );
 CREATE TABLE meta (
   space_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
-  format INTEGER NOT NULL, head_oid TEXT
+  format INTEGER NOT NULL, head_oid TEXT,
+  state TEXT NOT NULL CHECK (state IN ('committed', 'dirty', 'stale'))
 );
