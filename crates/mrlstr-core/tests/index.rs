@@ -5,7 +5,7 @@ use common::{Fixture, TestResult, human, human_grant, item_path, request, write}
 use mrlstr_core::{
     ContextEntryDocument, Error, Field, FieldType, FieldValue, ItemInput, Kind, ListInput,
     ListSchema, Op,
-    index::{Index, LogicalSnapshot, SyncMode},
+    index::{Index, IndexReader, IndexState, LogicalSnapshot, ReaderFactory, SyncMode},
     item, list,
 };
 use ulid::Ulid;
@@ -362,6 +362,11 @@ fn assert_invalidated(before: &LogicalSnapshot, index: &Index) -> TestResult {
     assert_eq!(meta.len(), old_meta.len());
     for row in meta {
         assert!(row["head_oid"].is_null(), "{row:?}");
+        assert_eq!(row["state"], "stale");
+        assert_eq!(
+            index.reader_factory().open()?.state(common::space_id())?,
+            IndexState::Stale
+        );
     }
     Ok(())
 }
@@ -652,6 +657,11 @@ fn dirty_worktree_rebuild_reports_state() -> TestResult {
     )?;
     let report = index.sync_space(&fixture.space)?;
     assert!(report.dirty_worktree);
+    assert_eq!(index.state(common::space_id())?, IndexState::Dirty);
+    assert_eq!(
+        index.reader_factory().open()?.state(common::space_id())?,
+        IndexState::Dirty
+    );
     assert_eq!(report.external_changes, vec![item_path("reading")]);
     assert_eq!(
         index
@@ -666,6 +676,12 @@ fn dirty_worktree_rebuild_reports_state() -> TestResult {
         common::item("First"),
     )?;
     assert!(!index.sync_space(&fixture.space)?.dirty_worktree);
+    assert_eq!(
+        index.state(common::space_id())?,
+        IndexState::Committed {
+            head: Some(head.parse()?)
+        }
+    );
     assert_eq!(
         index
             .item(common::space_id(), common::ITEM_ID.parse()?)?
@@ -874,5 +890,282 @@ fn profile_open_rebuilds_missing_stale_and_future_index() -> TestResult {
         )?,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn reader_handles_share_the_read_set_and_outlive_the_writer() -> TestResult {
+    fn send<T: Send>() {}
+    fn factory_traits<T: Clone + Send + Sync>() {}
+    send::<IndexReader>();
+    factory_traits::<ReaderFactory>();
+    let fixture = Fixture::with_list()?;
+    let (_dir, mut index) = index()?;
+    index.sync_space(&fixture.space)?;
+    let factory = index.reader_factory();
+    let reader = factory.open()?;
+    let list = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    assert_eq!(
+        reader.items_in_list(common::space_id(), list)?,
+        index.items_in_list(common::space_id(), list)?
+    );
+    assert_eq!(
+        reader.item(common::space_id(), common::ITEM_ID.parse()?)?,
+        index.item(common::space_id(), common::ITEM_ID.parse()?)?
+    );
+    assert_eq!(
+        reader.lists_in_space(common::space_id())?,
+        index.lists_in_space(common::space_id())?
+    );
+    assert_eq!(reader.spaces()?, index.spaces()?);
+    assert_eq!(
+        reader.context_entries(common::space_id())?,
+        index.context_entries(common::space_id())?
+    );
+    assert_eq!(reader.logical_rows()?, index.logical_rows()?);
+    assert!(matches!(
+        reader.state(Ulid::generate()),
+        Err(Error::NotFound)
+    ));
+    let expected = IndexState::Committed {
+        head: Some(fixture.head()?.parse()?),
+    };
+    assert_eq!(reader.state(common::space_id())?, expected);
+    let encoded = serde_json::to_string(&expected)?;
+    assert_eq!(serde_json::from_str::<IndexState>(&encoded)?, expected);
+    drop(reader);
+    drop(index);
+    assert_eq!(factory.open()?.state(common::space_id())?, expected);
+    Ok(())
+}
+
+#[test]
+fn reader_rejects_format_one_without_rebuilding() -> TestResult {
+    let (dir, index) = index()?;
+    let factory = index.reader_factory();
+    drop(index);
+    let connection = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    connection.pragma_update(None, "user_version", 1)?;
+    assert!(
+        matches!(factory.open(), Err(Error::Validation(message)) if message.contains('1') && message.contains('2'))
+    );
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_reader_does_not_block_checkpoints() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let (dir, mut index) = index()?;
+    index.sync_space(&fixture.space)?;
+    let reader = index.reader_factory().open()?;
+    reader.logical_rows()?;
+    index.rebuild_space(&fixture.space)?;
+    let connection = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    let (busy, log, checkpointed) =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+    assert_eq!((busy, log, checkpointed), (0, 0, 0));
+    assert_eq!(reader.spaces()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn readers_complete_during_a_parked_rebuild() -> TestResult {
+    let elapsed = common::reader_contention(300)?;
+    // This is a debug-build liveness bound, not a performance budget.
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    Ok(())
+}
+
+#[test]
+fn reconcile_rebuilds_dirty_and_stale_even_with_matching_head() -> TestResult {
+    let (state, _data, mut profile) = profile_fixture()?;
+    let space = create_space(&mut profile, "Home")?;
+    let id = space.id().ok_or("missing id")?;
+    let mut index = Index::open(&profile)?;
+    let connection = rusqlite::Connection::open(state.path().join("index.sqlite"))?;
+    for state in ["dirty", "stale"] {
+        connection.execute("UPDATE meta SET state=?1", [state])?;
+        connection.execute("UPDATE lists SET name='incorrect'", [])?;
+        index.reconcile(&profile)?;
+        assert_eq!(index.lists_in_space(id)?[0]["name"], "Reading");
+        assert!(matches!(
+            index.state(id)?,
+            IndexState::Committed { head: Some(_) }
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn format_one_profile_rebuilds_once_with_format_two_columns() -> TestResult {
+    let (state, _data, mut profile) = profile_fixture()?;
+    let space = create_space(&mut profile, "Home")?;
+    let id = space.id().ok_or("missing id")?;
+    let actor = mrlstr_core::Actor::human(profile.manifest());
+    let grant = mrlstr_core::Grant::implicit_human(id, actor.identity())?;
+    let list = list::all(&space, &actor, &grant)?.remove(0).manifest.id;
+    item::add(
+        &space,
+        list,
+        vec![ItemInput {
+            title: "First".into(),
+            ..ItemInput::default()
+        }],
+        &actor,
+        &grant,
+    )?;
+    let path = state.path().join("index.sqlite");
+    let connection = rusqlite::Connection::open(&path)?;
+    let old_schema = include_str!("../src/index/schema.sql")
+        .replace(
+            "  completable INTEGER NOT NULL CHECK (completable IN (0, 1)),\n",
+            "",
+        )
+        .replace("created_instant TEXT NOT NULL, ", "")
+        .replace(
+            ",\n  state TEXT NOT NULL CHECK (state IN ('committed', 'dirty', 'stale'))",
+            "",
+        );
+    connection.execute_batch(&old_schema)?;
+    connection.pragma_update(None, "user_version", 1)?;
+    drop(connection);
+    let mut index = Index::open(&profile)?;
+    assert_eq!(index.lists_in_space(id)?[0]["completable"], 1);
+    let indexed = index.items_in_list(id, list)?.remove(0);
+    assert_eq!(indexed.created_instant.len(), 30);
+    assert!(indexed.created_instant.ends_with('Z'));
+    assert_eq!(index.logical_rows()?.tables["meta"][0]["format"], 2);
+    assert_eq!(index.sync_space(&space)?.mode, SyncMode::NoOp);
+    let before = index.logical_rows()?;
+    drop(index);
+    assert_eq!(Index::open(&profile)?.logical_rows()?, before);
+    Ok(())
+}
+
+#[test]
+fn unborn_branch_is_committed_without_head() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    mrlstr_core::repository::init(dir.path())?;
+    std::fs::write(dir.path().join("_space.toml"), common::SPACE_TOML)?;
+    let space = mrlstr_core::Space::open(dir.path())?;
+    let (_state, mut index) = index()?;
+    index.sync_space(&space)?;
+    assert_eq!(
+        index.state(space.id().ok_or("missing id")?)?,
+        IndexState::Committed { head: None }
+    );
+    assert_eq!(
+        index.reader_factory().open()?.state(common::space_id())?,
+        IndexState::Committed { head: None }
+    );
+    std::fs::write(
+        dir.path().join("_space.toml"),
+        common::SPACE_TOML.replace("Home", "Renamed"),
+    )?;
+    assert_eq!(index.sync_space(&space)?.mode, SyncMode::Rebuild);
+    assert_eq!(index.spaces()?[0]["name"], "Renamed");
+    std::fs::create_dir_all(dir.path().join("lists/reading"))?;
+    std::fs::write(
+        dir.path().join("lists/reading/_list.toml"),
+        common::LIST_TOML,
+    )?;
+    index.sync_space(&space)?;
+    assert_eq!(index.state(common::space_id())?, IndexState::Dirty);
+    Ok(())
+}
+
+#[test]
+fn created_instant_normalizes_canonical_created_and_orders_variable_precision() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let (state, mut index) = index()?;
+    let dates = [
+        "2026-12-12T00:00:00Z",
+        "2026-12-12T00:00:00.1Z",
+        "2026-12-12T00:00:00.000000001Z",
+    ];
+    let mut changes = Vec::new();
+    for date in dates {
+        let id = Ulid::generate();
+        let bytes = String::from_utf8(common::item("Precision"))?
+            .replace(common::ITEM_ID, &id.to_string())
+            .replace("2026-12-11T09:00:00Z", date);
+        changes.push(write(&format!("lists/reading/items/{id}.md"), bytes));
+    }
+    // M1 parsing canonicalises `created` through jiff before the index
+    // projects it, so `created` is the canonical spelling, not the file's
+    // bytes: jiff drops trailing fractional zeros, printing `.100Z` as `.1Z`.
+    let trailing = Ulid::generate();
+    let bytes = String::from_utf8(common::item("Trailing zeros"))?
+        .replace(common::ITEM_ID, &trailing.to_string())
+        .replace("2026-12-11T09:00:00Z", "2026-12-12T00:00:00.100Z");
+    changes.push(write(&format!("lists/reading/items/{trailing}.md"), bytes));
+    fixture
+        .writer()
+        .commit(&human(), &human_grant(), &request(Op::UpdateItems, changes))?;
+    index.sync_space(&fixture.space)?;
+    let connection = rusqlite::Connection::open(state.path().join("index.sqlite"))?;
+    let dates = connection
+        .prepare("SELECT created FROM items WHERE title='Precision' ORDER BY created_instant")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        dates,
+        [
+            "2026-12-12T00:00:00Z",
+            "2026-12-12T00:00:00.000000001Z",
+            "2026-12-12T00:00:00.1Z"
+        ]
+    );
+    let (created, created_instant) = connection.query_row(
+        "SELECT created,created_instant FROM items WHERE title='Trailing zeros'",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    assert_eq!(created, "2026-12-12T00:00:00.1Z");
+    assert_eq!(created_instant, "2026-12-12T00:00:00.100000000Z");
+    let reader = index.reader_factory().open()?;
+    let list = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
+    for item in reader.items_in_list(common::space_id(), list)? {
+        assert_eq!(item.created_instant.len(), 30);
+    }
+    Ok(())
+}
+
+#[test]
+fn list_completable_is_the_effective_flag() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let (_state, mut index) = index()?;
+    for (name, completable) in [("Table", false), ("Opt in", true)] {
+        list::create(
+            &fixture.space,
+            ListInput {
+                name: name.into(),
+                kind: Kind::Table,
+                completable,
+                fields: vec![],
+                commit_template: None,
+            },
+            &human(),
+            &human_grant(),
+        )?;
+    }
+    index.sync_space(&fixture.space)?;
+    for row in index
+        .reader_factory()
+        .open()?
+        .lists_in_space(common::space_id())?
+    {
+        assert_eq!(row["completable"], i32::from(row["name"] != "Table"));
+    }
     Ok(())
 }

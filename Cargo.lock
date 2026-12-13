@@ -2195,6 +2195,7 @@ dependencies = [
  "jiff 1.1.1",
  "jsonschema",
  "notify",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",

@@ -1,3 +1,4 @@
+# Review on bump: rand and getrandom (Cursor OS entropy and platform support).
 [advisories]
 db-urls = ["https://github.com/RustSec/advisory-db"]
 ignore = []

@@ -109,7 +109,7 @@ An opaque continuation token that resumes a query at the next **Page**. Valid on
 _Avoid_: Offset, page number
 
 **Index State**:
-What the index is showing for a **Space**: committed (the files at a known **Commit**), dirty (uncommitted external edits on disk), or stale (an update failed and a rebuild is pending). A state to display, never an error.
+What the index is showing for a **Space**: committed (the files at a known **Commit**, or an empty **Space** before its first **Commit**), dirty (uncommitted external edits on disk), or stale (an update failed and a rebuild is pending). A state to display, never an error.
 
 **Backups and Devices**:
 The optional encrypted transfer of selected **Spaces** between machines.
