@@ -133,7 +133,8 @@ JSON. Three combinators and one leaf:
   text. `created` is normalised to a fixed-width instant before any
   comparison: the index projects `created` as RFC 3339 UTC with exactly nine
   fractional digits (`2026-12-12T00:00:00.000000000Z`; M1 accepts variable
-  precision on input and `items.created` keeps the Item's own spelling), the
+  precision on input and `items.created` keeps the document's canonical
+  variable-precision spelling), the
   compiler normalises filter operands the same way, and the oracle and
   Cursor keys use the normalised form, so text order is chronological order.
 - Absent values. A Field with no value in the Item (no `item_fields` row,

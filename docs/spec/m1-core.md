@@ -428,7 +428,7 @@ A format-1 database is discarded and rebuilt once on open, not migrated as a
 Space file format.
 
 `lists.completable` is the effective flag (Checklist or opt-in).
-`items.created` retains the Item's spelling; `items.created_instant` normalizes
+`items.created` holds the document's canonical spelling (variable fractional precision, as M1 parses it); `items.created_instant` normalizes
 it through `document::normalize_created` to RFC 3339 UTC with exactly nine
 fractional digits, so text comparison is chronological. `fields_json` includes
 custom values and optional `parent` for whole-Item reads. Multiselect/relation

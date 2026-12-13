@@ -89,9 +89,12 @@ pub struct IndexedItem {
     pub done: Option<bool>,
     /// Fractional ordering key.
     pub sort: String,
-    /// Item's own RFC 3339 creation time spelling.
+    /// The document's canonical RFC 3339 UTC creation spelling as M1 parses
+    /// it: variable fractional precision with trailing zeros dropped
+    /// (`2026-12-12T00:00:00.100Z` becomes `2026-12-12T00:00:00.1Z`).
     pub created: String,
-    /// Creation time normalized to exactly nine fractional digits in UTC.
+    /// Creation time normalized to exactly nine fractional digits in UTC, the
+    /// fixed-width form for text comparison.
     pub created_instant: String,
     /// Markdown notes.
     pub body: String,

@@ -1085,7 +1085,7 @@ fn unborn_branch_is_committed_without_head() -> TestResult {
 }
 
 #[test]
-fn created_instant_retains_spelling_and_orders_variable_precision() -> TestResult {
+fn created_instant_normalizes_canonical_created_and_orders_variable_precision() -> TestResult {
     let fixture = Fixture::with_list()?;
     let (state, mut index) = index()?;
     let dates = [
@@ -1101,6 +1101,14 @@ fn created_instant_retains_spelling_and_orders_variable_precision() -> TestResul
             .replace("2026-12-11T09:00:00Z", date);
         changes.push(write(&format!("lists/reading/items/{id}.md"), bytes));
     }
+    // M1 parsing canonicalises `created` through jiff before the index
+    // projects it, so `created` is the canonical spelling, not the file's
+    // bytes: jiff drops trailing fractional zeros, printing `.100Z` as `.1Z`.
+    let trailing = Ulid::generate();
+    let bytes = String::from_utf8(common::item("Trailing zeros"))?
+        .replace(common::ITEM_ID, &trailing.to_string())
+        .replace("2026-12-11T09:00:00Z", "2026-12-12T00:00:00.100Z");
+    changes.push(write(&format!("lists/reading/items/{trailing}.md"), bytes));
     fixture
         .writer()
         .commit(&human(), &human_grant(), &request(Op::UpdateItems, changes))?;
@@ -1118,6 +1126,13 @@ fn created_instant_retains_spelling_and_orders_variable_precision() -> TestResul
             "2026-12-12T00:00:00.1Z"
         ]
     );
+    let (created, created_instant) = connection.query_row(
+        "SELECT created,created_instant FROM items WHERE title='Trailing zeros'",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    assert_eq!(created, "2026-12-12T00:00:00.1Z");
+    assert_eq!(created_instant, "2026-12-12T00:00:00.100000000Z");
     let reader = index.reader_factory().open()?;
     let list = mrlstr_core::ListManifest::parse(common::LIST_TOML)?.id;
     for item in reader.items_in_list(common::space_id(), list)? {
