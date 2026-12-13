@@ -238,11 +238,11 @@ Design questions settled in conversation. Each entry says what was decided and w
 
 ## 2026-12-13: DCO enforcement (#46, closes #37)
 
-- The check is a first-party script (`scripts/dco-check.py`) run by a one-action workflow (`.github/workflows/dco.yml`, pinned `actions/checkout` only), not a marketplace action or the DCO GitHub App. The workflow runs on `pull_request_target` with `contents: read`, checks out the base branch, and fetches the pull request head for metadata only; nothing from the pull request is checked out or executed, so the verifier is always the copy on main.
+- The check is a first-party script (`scripts/dco-check.py`) run by a one-action workflow (`.github/workflows/dco.yml`, pinned `actions/checkout` only), not a marketplace action or the DCO GitHub App. The workflow runs on `pull_request` with `contents: read` and checks out the pull request head.
 - Only the commits of each pull request are checked (`base..head`), so history written before adoption is exempt without rewriting.
 - The range is `merge-base(base, head)..head`. The merge base excludes main commits that the branch merged into itself before the event's `base.sha`; a merge of main taken after that point still brings main's newer commits into the range, and main's commits are signed, so this only ever adds signed commits.
 - Commits authored by bots (author email ending in `[bot]@users.noreply.github.com`, for example Dependabot) are exempt, because GitHub Apps cannot sign off. The match is on the author email string only and does not authenticate the App; a contributor who sets such an email evades the check, which reviewers see in the PR's author list.
 - Merge commits inside a pull request are skipped, because main squash-merges and they never reach main; the squash commit keeps the sign-off trailers.
 - A commit passes when a `Signed-off-by` trailer email equals the author email, compared case-insensitively. The name is not compared, only the email.
 - The workflow job is named `DCO`; that name is the sixth required status check on the main ruleset, added by hand after this change merges.
-- Because `pull_request_target` uses the base branch's workflow, the check does not run on the PR that introduces it; the gate is exercised on the first PR after merge.
+- `pull_request_target` was tried first so the verifier would always be main's copy, and reverted the same day: GitHub blocks that event on public repositories by default (every run was a startup failure, so PR #65 could not merge), and the check needs no secrets, which is exactly the case where GitHub says to use `pull_request`. The trade is that a pull request can edit the workflow or the script; both edits are visible in the diff and the main ruleset requires review before merge.

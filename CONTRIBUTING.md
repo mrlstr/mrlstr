@@ -15,8 +15,9 @@ the DCO check landed) are exempt and will not be rewritten; the check inspects
 only the commits of each pull request. Commits authored by bots such as
 Dependabot are exempt. Merge commits inside a pull request are ignored because
 main uses squash merges, and the squash commit keeps the trailers.
-The check runs the script from main, not from the pull request, so a pull
-request cannot change its own verifier.
+The check runs on `pull_request`, so the workflow and the script come from
+the pull request itself; a change to either shows in the diff and reviewers
+must treat it as part of the change under review.
 
 ## Fixing a missing sign-off
 
