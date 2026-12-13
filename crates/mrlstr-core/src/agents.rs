@@ -112,6 +112,8 @@ pub struct Agents {
     cache: Mutex<Cache>,
     data: PathBuf,
     now: TimeSource,
+    #[cfg(feature = "test-seams")]
+    cold_verification_hook: Option<Box<dyn Fn() + Send + Sync>>,
     lookups: AtomicU64,
     verifications: AtomicU64,
     cache_hits: AtomicU64,
@@ -306,9 +308,13 @@ impl AuditEvent {
 /// (mode 0600 on Unix, before SQLite opens it, so the `-wal` and `-shm` files
 /// SQLite derives from it are 0600 too). Windows inherits the user-profile DACL.
 ///
+/// Records the owning Profile ULID and refuses a database owned by another
+/// Profile. A later swap of `mrlstr.toml` under the same basename is out of scope.
+///
 /// # Errors
-/// Returns filesystem errors, [`Error::Format`] for a newer schema, and
-/// [`Error::Index`] for SQLite failures.
+/// Returns filesystem errors, [`Error::Format`] for a newer schema,
+/// [`Error::Index`] for SQLite failures, and [`Error::Validation`] if the
+/// database belongs to another Profile.
 pub fn open(profile: &Profile) -> Result<Agents, Error> {
     let state = &profile.paths().state;
     crate::profile::create_private_dir(state)?;
@@ -319,11 +325,40 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
     schema::migrate(&mut connection)?;
+    {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'profile_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let profile_id = profile.manifest().id.to_string();
+        match owner {
+            Some(owner) if owner != profile_id => {
+                return Err(Error::Validation(
+                    "grants database belongs to another Profile".into(),
+                ));
+            }
+            None => {
+                transaction.execute(
+                    "INSERT INTO settings (key, value) VALUES ('profile_id', ?1)",
+                    [profile_id],
+                )?;
+            }
+            Some(_) => {}
+        }
+        transaction.commit()?;
+    }
     Ok(Agents {
         connection: Mutex::new(connection),
         cache: Mutex::new(Cache::default()),
         data: profile.paths().data.clone(),
         now: Box::new(Instant::now),
+        #[cfg(feature = "test-seams")]
+        cold_verification_hook: None,
         lookups: AtomicU64::new(0),
         verifications: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
@@ -412,6 +447,10 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
             issued: (agents.now)(),
         })
     };
+    #[cfg(feature = "test-seams")]
+    if let Some(hook) = &agents.cold_verification_hook {
+        hook();
+    }
     let mut cache = agents.cache();
     if cache.epoch == epoch {
         let now = (agents.now)();
@@ -450,6 +489,15 @@ fn touch_last_used(connection: &Connection, id: &str) -> Result<(), Error> {
 }
 
 impl Agents {
+    /// Run a test hook after a cold Grants snapshot, with no connection guard held.
+    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_cold_verification_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.cold_verification_hook = Some(Box::new(hook));
+        self
+    }
+
     /// Replace the monotonic time source used for cache TTLs.
     ///
     /// A test seam only: production code keeps the default `Instant::now`.
@@ -1118,6 +1166,8 @@ mod tests {
             cache: Mutex::new(Cache::default()),
             data: PathBuf::new(),
             now: Box::new(Instant::now),
+            #[cfg(feature = "test-seams")]
+            cold_verification_hook: None,
             lookups: AtomicU64::new(0),
             verifications: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),

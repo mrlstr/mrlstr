@@ -218,6 +218,7 @@ WAL mode, one connection behind a mutex, migrations keyed by `user_version`.
 `Agents::open` creates `~/.mrlstr/<profile>/` with mode 0700 and the database
 with 0600 when missing. The MCP crate never opens `grants.db` and never
 constructs a `Grant`; the desktop app reaches the same module through IPC.
+`open` records the owning Profile ULID in `settings` and refuses a database recorded for another Profile, because the state directory is keyed by the data directory name.
 
 M3 Grants are Space-level `Grant::default_rules(space_id, agent, level)`.
 The UI offers Read and Write; Propose is storable; Reveal is always false.
@@ -287,7 +288,7 @@ CREATE TABLE audit (
   count INTEGER NOT NULL DEFAULT 1        -- coalesced repeats
 );
 CREATE TABLE settings (
-  key TEXT PRIMARY KEY CHECK (key IN ('paused', 'mcp_port')),
+  key TEXT PRIMARY KEY CHECK (key IN ('paused', 'mcp_port', 'profile_id')),
   value TEXT NOT NULL
 );
 ```

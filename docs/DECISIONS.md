@@ -259,6 +259,8 @@ Design questions settled in conversation. Each entry says what was decided and w
 
 ## 2026-12-13: #47 agents module
 
+- `open` binds `grants.db` to the canonical Profile ULID in `settings.profile_id`, inserting or checking it in an immediate transaction after migrations. The state directory is keyed by the data directory basename, so unrelated Profiles with the same name otherwise share Agents, Grants, and Audit Events. A mismatch fails closed with a Validation message containing no paths or ids. A later swap of `mrlstr.toml` under the same basename is out of scope.
+- `with_cold_verification_hook` is compiled only with `test-seams` and runs after the Grants snapshot releases its connection guard, before cache insertion. Two Barriers deterministically park authentication across a Grant downgrade or revocation; a channel timeout bounds the test's blocking waits and joins. The old snapshot may finish, but the changed epoch must prevent caching it.
 - New crates, all MIT OR Apache-2.0 (allowed by `deny.toml`), declared in `[workspace.dependencies]` with `default-features = false` and only the features used:
   - `argon2` 0.6.0, RustCrypto (password-hashes), features `alloc`, `password-hash`, `zeroize`: argon2id hashing of the Agent Token secret. Pulls `password-hash` 0.6, `phc` 0.6, `blake2` 0.11, and `base64ct` 1 from the same org.
   - `sha2` 0.11, RustCrypto (hashes), feature `zeroize`: SHA-256 of the presented token as the verification cache key; wipes the hasher block buffer on drop through `digest/zeroize`. Already in the tree through `rmcp` at the same version.

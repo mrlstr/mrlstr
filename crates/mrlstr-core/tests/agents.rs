@@ -3,7 +3,11 @@ mod common;
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -175,6 +179,135 @@ fn advance(clock: &Mutex<Instant>, by: Duration) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *now += by;
+}
+
+#[test]
+fn grants_db_bound_to_profile_id() -> TestResult {
+    let setup = setup(1)?;
+    let other_root = tempfile::tempdir()?;
+    let other_data = other_root.path().join(
+        setup
+            .profile
+            .paths()
+            .data
+            .file_name()
+            .ok_or("missing data name")?,
+    );
+    let other_profile =
+        mrlstr_core::profile::create(&other_data, setup.profile.manifest().author.clone())?;
+    assert_eq!(setup.profile.paths().state, other_profile.paths().state);
+    assert_ne!(setup.profile.manifest().id, other_profile.manifest().id);
+    let agents = setup.agents()?;
+    let issued = agents.create(input("Scout"), &[write(setup.spaces[0])], &setup.human())?;
+    let connection = setup.second_connection()?;
+    let before = agents.list()?;
+    let audit = audit_rows(&connection)?;
+    connection.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+    let bytes = std::fs::read(setup.db())?;
+
+    assert!(matches!(
+        agents::open(&other_profile),
+        Err(Error::Validation(message)) if message == "grants database belongs to another Profile"
+    ));
+    assert_eq!(std::fs::read(setup.db())?, bytes);
+    assert_eq!(agents.list()?, before);
+    assert_eq!(audit_rows(&connection)?, audit);
+    let owner: String = connection.query_row(
+        "SELECT value FROM settings WHERE key = 'profile_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(owner, setup.profile.manifest().id.to_string());
+    assert_eq!(
+        authenticate(&agents, issued.expose())?.agent_id(),
+        issued.agent_id
+    );
+    let reopened = setup.agents()?;
+    assert_eq!(reopened.list()?, agents.list()?);
+    assert_eq!(
+        authenticate(&reopened, issued.expose())?.agent_id(),
+        issued.agent_id
+    );
+    Ok(())
+}
+
+#[test]
+fn grant_change_during_cold_authentication_is_not_cached() -> TestResult {
+    let setup = setup(1)?;
+    let space = setup.spaces[0];
+    for revoke in [false, true] {
+        let snapshot_ready = Arc::new(Barrier::new(2));
+        let change_done = Arc::new(Barrier::new(2));
+        let ready = Arc::clone(&snapshot_ready);
+        let done = Arc::clone(&change_done);
+        let first = AtomicBool::new(true);
+        let agents = Arc::new(setup.agents()?.with_cold_verification_hook(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                ready.wait();
+                done.wait();
+            }
+        }));
+        let human = setup.human();
+        let issued = agents.create(input("Scout"), &[write(space)], &human)?;
+        let store = Arc::clone(&agents);
+        let token = issued.expose().to_owned();
+        let agent = issued.agent_id;
+        let (sender, receiver) = mpsc::channel();
+        // Keep all blocking barrier waits and joins off the test thread so
+        // a missing hook or a lock-order regression fails within the timeout.
+        let coordinator = std::thread::spawn(move || {
+            let authenticating = Arc::clone(&store);
+            let worker = std::thread::spawn(move || authenticate(&authenticating, &token));
+            snapshot_ready.wait();
+            let changed = if revoke {
+                store.revoke(agent, &human)
+            } else {
+                store.set_grants(
+                    agent,
+                    &[GrantChoice {
+                        space_id: space,
+                        level: GrantLevel::Read,
+                    }],
+                    &human,
+                )
+            };
+            change_done.wait();
+            let result = worker.join();
+            let _ = sender.send((changed, result));
+        });
+        let (changed, result) = receiver.recv_timeout(Duration::from_secs(15))?;
+        coordinator.join().map_err(|_| "coordinator panicked")?;
+        changed?;
+        let result = result.map_err(|_| "authentication thread panicked")?;
+        assert_eq!(agents.cache_keys(), [] as [[u8; 32]; 0]);
+        assert_eq!(agents.counters(), (0, 1, 1));
+        if revoke {
+            assert!(matches!(result, Ok(_) | Err(Error::NotPaired)));
+            assert!(matches!(
+                authenticate(&agents, issued.expose()),
+                Err(Error::NotPaired)
+            ));
+            assert_eq!(agents.cache_keys(), [] as [[u8; 32]; 0]);
+            assert_eq!(agents.counters(), (0, 2, 1));
+        } else {
+            let snapshot = result?;
+            let expected = Grant::default_rules(
+                space,
+                ActorId::new(ActorKind::Agent, agent),
+                GrantLevel::Write,
+            );
+            assert_eq!(snapshot.grant_for(space), Some(&expected));
+            let refreshed = authenticate(&agents, issued.expose())?;
+            let expected = Grant::default_rules(
+                space,
+                ActorId::new(ActorKind::Agent, agent),
+                GrantLevel::Read,
+            );
+            assert_eq!(refreshed.grant_for(space), Some(&expected));
+            assert_eq!(agents.counters(), (0, 2, 2));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -654,7 +787,7 @@ fn concurrent_cold_authentication_throttles_last_used_writes() -> TestResult {
          CREATE TRIGGER count_activity AFTER UPDATE OF last_used ON tokens
          BEGIN UPDATE activity_writes SET count = count + 1; END;",
     )?;
-    let barrier = std::sync::Barrier::new(2);
+    let barrier = Barrier::new(2);
     // Separate caches guarantee both verifications stay cold regardless of scheduling.
     std::thread::scope(|scope| {
         for store in [&agents, &other] {
