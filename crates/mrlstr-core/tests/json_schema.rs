@@ -318,3 +318,71 @@ fn schema_engine_enforces_date_time_formats() -> Result<(), Box<dyn Error>> {
     assert!(!validator.is_valid(&json!("not-a-timestamp")));
     Ok(())
 }
+
+#[test]
+fn filter_schema_validates_requests_pages_and_rejects_invalid_examples()
+-> Result<(), Box<dyn Error>> {
+    let schema = validator("filter")?;
+    let list = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+    for filter in [
+        json!(null),
+        json!({"field":"title","op":"contains","value":"%_"}),
+        json!({"and":[{"field":"status","op":"ne","value":"closed"},{"not":{"field":"done","op":"eq","value":true}}]}),
+        json!({"or":[{"field":"tags","op":"has_all","value":["open","closed"]},{"field":"parent","op":"is_empty"}]}),
+    ] {
+        let request = json!({"list":list,"filter":filter,"sort":[{"field":"created","dir":"desc"}],"group_by":{"field":"status"},"limit":5});
+        assert!(
+            schema.is_valid(&request),
+            "{:?}",
+            schema.iter_errors(&request).collect::<Vec<_>>()
+        );
+        let typed: mrlstr_core::query::QueryRequest = serde_json::from_value(request)?;
+        assert!(schema.is_valid(&serde_json::to_value(typed)?));
+    }
+    for filter in [
+        json!({"and":[]}),
+        json!({"or":[]}),
+        json!({"not":[]}),
+        json!({"field":"title","op":"eq"}),
+        json!({"field":"title","op":"eq","value":null}),
+        json!({"field":"title","op":"is_set","value":true}),
+        json!({"field":"title","op":"unknown","value":"a"}),
+        json!({"field":"title","op":"gt","value":"a"}),
+        json!({"field":"done","op":"eq","value":"true"}),
+        json!({"field":"parent","op":"eq","value":"bad"}),
+        json!({"field":"created","op":"gte","value":"2026-02-30T00:00:00Z"}),
+        json!({"field":"created","op":"eq","value":"2026-12-12T00:00:00+01:00"}),
+        json!({"field":"id","op":"eq","value":list}),
+        json!({"field":"num","op":"in","value":[]}),
+        json!({"field":"tags","op":"has_any","value":[false]}),
+        json!({"field":"title","op":"eq","value":"a","extra":1}),
+    ] {
+        assert!(
+            !schema.is_valid(&json!({"list":list,"filter":filter})),
+            "{filter}"
+        );
+    }
+    for extra in [
+        json!({"limit":0}),
+        json!({"limit":501}),
+        json!({"sort":[{"field":"title"}]}),
+        json!({"group_by":{"field":"title"}}),
+        json!({"unexpected":true}),
+    ] {
+        let mut request = extra;
+        request["list"] = json!(list);
+        assert!(!schema.is_valid(&request), "{request}");
+    }
+    let page = mrlstr_core::query::QueryPage {
+        rows: vec![],
+        next_cursor: None,
+        groups: Some(vec![mrlstr_core::query::Group {
+            key: None,
+            count: 0,
+        }]),
+        groups_omitted: None,
+        state: mrlstr_core::index::IndexState::Committed { head: None },
+    };
+    assert!(schema.is_valid(&serde_json::to_value(page)?));
+    Ok(())
+}

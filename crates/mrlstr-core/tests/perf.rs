@@ -148,3 +148,68 @@ fn readers_during_10k_rebuild() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "release-only performance gate; run with --release --run-ignored all"]
+fn filtered_sorted_grouped_query_under_50ms() -> TestResult {
+    use mrlstr_core::query::{self, QueryRequest};
+    if cfg!(debug_assertions) {
+        return Err("run this performance gate with --release".into());
+    }
+    let fixture = Fixture::with_list()?;
+    let list = ListManifest::parse(common::LIST_TOML)?.id;
+    item::add(
+        &fixture.space,
+        list,
+        (0..9999)
+            .map(|n| ItemInput {
+                title: format!("Item {n}"),
+                ..ItemInput::default()
+            })
+            .collect(),
+        &human(),
+        &human_grant(),
+    )?;
+    let state = tempfile::tempdir()?;
+    let mut index = Index::open_path(&state.path().join("index.sqlite"))?;
+    index.sync_space(&fixture.space)?;
+    let reader = index.reader_factory().open()?;
+    let request: QueryRequest = serde_json::from_value(serde_json::json!({
+        "list":list.to_string(),
+        "filter":{"field":"title","op":"contains","value":"Item"},
+        "sort":[{"field":"title","dir":"desc"}],
+        "group_by":{"field":"created"},
+        "limit":100
+    }))?;
+    let mut best = Duration::MAX;
+    for run in 0..=5 {
+        let start = Instant::now();
+        let page = query::items(
+            &reader,
+            &fixture.space,
+            request.clone(),
+            &human(),
+            &human_grant(),
+        )?;
+        let elapsed = start.elapsed();
+        assert_eq!(page.rows.len(), 100);
+        assert_eq!(
+            page.groups
+                .ok_or("missing groups")?
+                .iter()
+                .map(|g| g.count)
+                .sum::<u64>(),
+            9999
+        );
+        assert!(page.next_cursor.is_some());
+        if run > 0 {
+            best = best.min(elapsed);
+        }
+    }
+    measure(
+        "filtered_sorted_grouped_query_under_50ms",
+        best,
+        Duration::from_millis(50),
+    );
+    Ok(())
+}

@@ -6,6 +6,9 @@ MIT-licensed JSON Schema 2020-12 contracts for Mr. Lister format v1.
 `list.schema.json` validates `_list.toml` after TOML parsing;
 `item.schema.json` validates an Item's parsed YAML front matter;
 `context-entry.schema.json` validates a Context Entry's parsed YAML front matter.
+`filter.schema.json` validates query requests and Pages, with `Filter`,
+`SortKey`, and `GroupBy` definitions for clients. Core additionally checks
+snapshot Field types, declared or indexed choices, and the total of 64 leaves.
 Markdown bodies, filename/key correspondence, unique Field keys, declared custom
 Field values, and Commit Template placeholders are additionally checked by core.
 

@@ -8,6 +8,7 @@
     "space.schema.json",
     "list.schema.json",
     "item.schema.json",
-    "context-entry.schema.json"
+    "context-entry.schema.json",
+    "filter.schema.json"
   ]
 }

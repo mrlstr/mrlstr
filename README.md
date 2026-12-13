@@ -16,7 +16,7 @@ with Actor/Batch/Op trailers, the dirty-worktree rule, and the ADR 0004
 tree-diff permission check. Profile/Space creation, List/Field/Item CRUD,
 fractional ordering, and same- or cross-Space moves use that write seam.
 Secret envelopes are reserved only;
-encryption and non-Checklist `done` opt-in are not implemented.
+encryption is not implemented. Completable Lists support optional `done`.
 The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
 The core `agents` module stores Agents, Grants, Paused, and Audit Events in
@@ -31,6 +31,10 @@ synchronization, rebuilds, three-valued Index State, and presence-only Secret
 Fields. ReaderFactory opens independent IndexReader handles without taking the
 writer mutex; each call reads one snapshot and idle readers hold no transaction.
 Core Context Entries support shared Read, persisted TTL, and bounded writes.
+M2 queries now compile a strict Filter AST from the index snapshot, order and
+group Items, and return Read-filtered Pages with sealed Cursors and Index State.
+The public Rust oracle and 256-case property harness verify SQL results and
+paging. Saved Views and the release pipeline remain separate M2 work.
 
 ## Layout and profiles
 
@@ -50,6 +54,9 @@ Core Context Entries support shared Read, persisted TTL, and bounded writes.
   and `IndexReader` in private Profile state;
   call `Index::after_write` or `sync_space` after each published Commit. Indexed
   reads are trusted storage APIs, not Agent-facing authorization shortcuts.
+- `mrlstr-core::query`: strict Filter compilation, a public Rust oracle,
+  Sort and Group counts, bounded Read refill, and process-local sealed Cursors;
+  Agent clients call `query::items` rather than trusted raw index reads.
 - `crates/mrlstr-core::context`: shared Context Entry CRUD, TTL, and size caps.
 - `mrlstr-core::watcher`: native debounced Space/HEAD observation, external-change
   reports, and joined shutdown; never commits. Call `Index::after_write` under
@@ -92,7 +99,8 @@ Cargo or pnpm dependencies from SHA-256 repositories.
 
 The ignored release gates exercise public core writes plus SQLite projection:
 10,000 Item inserts in < 3 s, one Item edit in < 20 ms, reader opening in < 5 ms,
-and four readers completing during a parked 10,000-Item rebuild in < 2 s. Run them explicitly;
+four readers completing during a parked 10,000-Item rebuild in < 2 s, and a
+filtered, sorted, grouped 10,000-Item query in < 50 ms. Run them explicitly;
 the normal correctness suite skips them:
 
 ```text
@@ -106,6 +114,8 @@ Windows measures the same scenarios without time assertions. The single-edit
 result is the minimum of five complete edit-and-index runs after one warm-up,
 against 100 Items. The Windows baseline is 16.6 s / 0.050 s; this is not a
 claim that Windows meets the raw budgets. See [#16 decisions](docs/DECISIONS.md).
+The query gate likewise takes the minimum of five runs after warm-up; the #41
+Windows measurement is 0.011 s. Its Linux/macOS CI budget is 150 ms.
 
 `windows_paths_crlf_longpaths` checks paths beyond 260 characters, CRLF
 ingestion, LF output, and repository-local Git settings. To see the M1 journey

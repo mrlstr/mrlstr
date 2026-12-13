@@ -467,7 +467,7 @@ fn relative_path(path: &Path) -> Result<&Path, Error> {
     Ok(path)
 }
 
-mod ulid_string {
+pub(crate) mod ulid_string {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
     use ulid::Ulid;
 

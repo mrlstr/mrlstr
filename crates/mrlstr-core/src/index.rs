@@ -77,11 +77,13 @@ pub struct LogicalSnapshot {
 }
 
 /// Whole-Item projection, with Secret Fields replaced by presence objects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexedItem {
     /// Canonical Item identity.
+    #[serde(with = "crate::manifest::ulid_string")]
     pub id: Ulid,
     /// Space-scoped List identity.
+    #[serde(with = "crate::manifest::ulid_string")]
     pub list_id: Ulid,
     /// Human-readable title.
     pub title: String,
@@ -154,6 +156,7 @@ impl ReaderFactory {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        crate::query::register_functions(&connection)?;
         let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if found != self.format {
             return Err(Error::Validation(format!(
@@ -302,6 +305,7 @@ impl Index {
                 std::io::Error::other(format!("cannot obtain Cursor entropy: {error}"))
             })?;
         let mut connection = Connection::open(&path)?;
+        crate::query::register_functions(&connection)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // A future disposable schema may have different dependency ordering.
@@ -571,6 +575,13 @@ impl Index {
 }
 
 impl IndexReader {
+    pub(crate) fn read<T>(
+        &self,
+        reads: impl FnOnce(&Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        read(&self.connection, reads)
+    }
+
     /// Items in one Space-scoped List, ordered by sort key then Item ULID.
     ///
     /// # Errors
@@ -666,7 +677,7 @@ fn item(connection: &Connection, space: Ulid, id: Ulid) -> Result<Option<Indexed
     .pop())
 }
 
-fn item_rows(
+pub(crate) fn item_rows(
     connection: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
@@ -755,7 +766,7 @@ fn read<T>(
     result
 }
 
-fn state(connection: &Connection, space: Ulid) -> Result<IndexState, Error> {
+pub(crate) fn state(connection: &Connection, space: Ulid) -> Result<IndexState, Error> {
     let (state, head) = connection
         .query_row(
             "SELECT state,head_oid FROM meta WHERE space_id=?1",
@@ -774,7 +785,7 @@ fn state(connection: &Connection, space: Ulid) -> Result<IndexState, Error> {
     }
 }
 
-fn logical_query(
+pub(crate) fn logical_query(
     connection: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
