@@ -1,14 +1,20 @@
 # Grants are ordered pathspec rules checked against the tree diff
 
+Amended 2026-12-12 (M3): `context/**` follows the Grant level, and a Write
+Grant may add a new List manifest.
+
 A Grant carries an ordered list of `(gitignore-style glob, level)` rules
 matched against repository-relative paths; last match wins. Core evaluates
 the commit's actual tree diff before committing, not the caller's claimed
 paths. Reveal is a separate boolean on the Grant, never a pathspec level.
 
-Default rules give `lists/**` the Grant level, `context/**` Write,
+Default rules give `lists/**` the Grant level, `context/**` the Grant level,
 `_list.toml` Propose, and `_space.toml` none. The `_list.toml` rule applies
 to List manifests under `lists/<slug>/`; gitignore-style basename matching
-and rule order make it override the broader `lists/**` rule.
+and rule order make it override the broader `lists/**` rule. One exception:
+a `lists/<slug>/_list.toml` whose tree-diff `ChangeKind` is Added gets the
+Grant level, and only if no List with the same ULID exists in HEAD. Core computes that kind from the actual diff, so no client can
+claim it.
 
 The Agent's handle is only opened on granted repositories: the repository
 boundary in ADR 0001 and the architecture is the first lock. Core may read
@@ -29,7 +35,11 @@ Enforcing permissions in MCP would make clients privileged shortcuts;
 
 ## Consequences
 
-Per-List Grants later require more rules, not a new permission model. Agent
-schema changes always become Proposals because List manifests require Propose,
-even when Item paths allow Write. A bug in MCP cannot widen access beyond
+Per-List Grants later require more rules, not a new permission model.
+Creating a List is a Write: the Task Board pattern has Agents open new Lists,
+and a new manifest changes no existing schema. Changing or deleting an
+existing List manifest requires Propose, even when Item paths allow Write,
+because it rewrites what every Item in the List means. A Read Grant cannot
+set or delete Context Entries, because Read is observation, never mutation.
+A bug in MCP cannot widen access beyond
 the granted repository handles and core's tree-diff check.
