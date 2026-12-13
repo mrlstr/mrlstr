@@ -57,6 +57,22 @@ A **Grant** level allowing direct changes subject to required deletion confirmat
 **Reveal**:
 Permission for an **Agent** to read the plaintext of **Secret Fields** in one **Space**. Separate from **Read**, **Propose**, and **Write**; never implied by them.
 
+**Pairing Request**:
+An **Agent**'s pending ask to be paired with a **Profile**. A human approves or denies it; an unanswered request expires, and an approved one is completed with a **Pairing Code**.
+
+**Pairing Code**:
+The six digits a human gives an **Agent** to complete an approved **Pairing Request**. Shown only in the app, only after approval.
+
+**Agent Token**:
+The secret an **Agent** presents to act under its **Grants**. Shown once at pairing, revocable at any time.
+_Avoid_: Session
+
+**Paused**:
+A **Profile** state in which every **Agent** call is refused until a human resumes it.
+
+**Audit Event**:
+A recorded denial or security-relevant action involving an **Agent**. Never contains **Item** content.
+
 **Actor**:
 The person or **Agent** responsible for a logical change.
 
