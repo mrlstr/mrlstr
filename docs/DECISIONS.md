@@ -235,3 +235,14 @@ Design questions settled in conversation. Each entry says what was decided and w
 - `mcp.json` carries `profile`, the Profile directory name (never a path or secret): `{"url", "profile", "version": 1}`. The bridge keys its keychain account `<profile>/<client>` from it before it holds a token; `pair_complete` and `whoami` still return `profile`.
 - `token_id` is an in-memory rate-limit and session key only: `IssuedToken`'s `Debug` prints `IssuedToken(******)`, the audit table records `agent_id`, and neither the token nor its id appears in logs, audit rows, or `mcp.json`.
 - ADR 0004's Added `_list.toml` exception applies only if no List with the same ULID exists in HEAD, so a Write Agent cannot reuse an existing List's id under a new slug.
+
+## 2026-12-13: DCO enforcement (#46, closes #37)
+
+- The check is a first-party script (`scripts/dco-check.py`) run by a one-action workflow (`.github/workflows/dco.yml`, pinned `actions/checkout` only), not a marketplace action or the DCO GitHub App. The workflow runs on `pull_request_target` with `contents: read`, checks out the base branch, and fetches the pull request head for metadata only; nothing from the pull request is checked out or executed, so the verifier is always the copy on main.
+- Only the commits of each pull request are checked (`base..head`), so history written before adoption is exempt without rewriting.
+- The range is `merge-base(base, head)..head`. The merge base excludes main commits that the branch merged into itself before the event's `base.sha`; a merge of main taken after that point still brings main's newer commits into the range, and main's commits are signed, so this only ever adds signed commits.
+- Commits authored by bots (author email ending in `[bot]@users.noreply.github.com`, for example Dependabot) are exempt, because GitHub Apps cannot sign off. The match is on the author email string only and does not authenticate the App; a contributor who sets such an email evades the check, which reviewers see in the PR's author list.
+- Merge commits inside a pull request are skipped, because main squash-merges and they never reach main; the squash commit keeps the sign-off trailers.
+- A commit passes when a `Signed-off-by` trailer email equals the author email, compared case-insensitively. The name is not compared, only the email.
+- The workflow job is named `DCO`; that name is the sixth required status check on the main ruleset, added by hand after this change merges.
+- Because `pull_request_target` uses the base branch's workflow, the check does not run on the PR that introduces it; the gate is exercised on the first PR after merge.
