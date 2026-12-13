@@ -58,7 +58,8 @@ pub(super) struct Generated {
     pub(super) secret_hash: Zeroizing<String>,
 }
 
-fn fill(buffer: &mut [u8]) -> Result<(), Error> {
+/// Fill `buffer` from the OS CSPRNG.
+pub(super) fn fill(buffer: &mut [u8]) -> Result<(), Error> {
     SysRng
         .try_fill_bytes(buffer)
         .map_err(|source| Error::Io(std::io::Error::other(source)))
@@ -103,7 +104,7 @@ pub(super) fn parse(presented: &str) -> Option<Presented<'_>> {
         .then_some(Presented { id, secret })
 }
 
-fn is_base32(value: &str) -> bool {
+pub(super) fn is_base32(value: &str) -> bool {
     value
         .bytes()
         .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
