@@ -209,7 +209,7 @@ fn component(
     b: &IndexedItem,
     fields: &[Field],
 ) -> Ordering {
-    let av = if group {
+    let mut av = if group {
         group_value(
             a,
             &GroupBy {
@@ -220,7 +220,7 @@ fn component(
     } else {
         value(a, name)
     };
-    let bv = if group {
+    let mut bv = if group {
         group_value(
             b,
             &GroupBy {
@@ -259,6 +259,13 @@ fn component(
                 FieldType::Text | FieldType::Url | FieldType::Select
             )
         });
+    if nocase {
+        for value in [&mut av, &mut bv] {
+            if let Value::String(text) = value {
+                text.truncate(super::text::prefix(text, 256).len());
+            }
+        }
+    }
     let result = rank.then_with(|| scalar_cmp(&av, &bv, nocase));
     if dir == SortDir::Desc {
         result.reverse()
@@ -269,7 +276,8 @@ fn component(
 
 /// Compare Items by Group, requested Sort, manual order, then identity.
 ///
-/// Text uses ASCII case folding; absent is last in both directions. Callers
+/// Text compares its UTF-8-boundary 256-byte prefix with ASCII case folding;
+/// absent is last in both directions. Callers
 /// should validate the ordering through [`super::items`] before using it.
 pub fn compare(
     sort: &[SortKey],

@@ -4,6 +4,9 @@ mod compile;
 mod cursor;
 mod oracle;
 mod page;
+mod text;
+
+pub(crate) use text::register as register_functions;
 
 pub use ast::{Cursor, Filter, GroupBy, Leaf, Op, QueryRequest, SortDir, SortKey};
 pub use oracle::{compare, matches};

@@ -468,11 +468,16 @@ impl Compiler<'_> {
                 text: false,
             });
         }
+        let text = name != "sort"
+            && matches!(r.kind, FieldType::Text | FieldType::Url | FieldType::Select);
         order.push(Order {
-            expr: col,
+            expr: if text {
+                format!("mrlstr_prefix({col},256)")
+            } else {
+                col
+            },
             dir,
-            text: name != "sort"
-                && matches!(r.kind, FieldType::Text | FieldType::Url | FieldType::Select),
+            text,
         });
         Ok(order)
     }
@@ -518,10 +523,16 @@ impl Compiled {
             .unwrap_or_else(|| "1".into());
         let mut order = Vec::new();
         let group = if let Some(group) = &request.group_by {
+            // Group identities and counts retain full values even when ordering
+            // their text components uses bounded prefixes.
+            let r = schema.field(&group.field, "group_by")?;
+            let mut expr = compiler.column(&group.field, r);
+            if r.created {
+                expr = format!("substr({expr},1,10)");
+            }
             let group_order = compiler.ordering(&group.field, group.dir, true)?;
-            let expr = group_order.last().map(|o| o.expr.clone());
             order.extend(group_order);
-            expr
+            Some(expr)
         } else {
             None
         };

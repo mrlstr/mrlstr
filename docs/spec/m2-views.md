@@ -161,9 +161,10 @@ and the Page shape are in the same file.
   `title`, `done`, `created`, `sort`. Not sortable: multiselect, relation,
   secret, `parent`. The compiler always appends `sort ASC, id ASC`, so order is
   total; with no `sort` that is the whole order (the List's manual order).
-- Text sorts by ASCII case-folded bytes (SQLite `NOCASE`); the Rust comparator
+- Text sorts by ASCII case-folded bytes of its first 256 bytes, cut at a
+  UTF-8 boundary (SQLite `NOCASE`); the Rust comparator
   reproduces it exactly, including SQLite's embedded-NUL behavior (comparison
-  stops at NUL, then equal prefixes compare original byte lengths).
+  stops at NUL, then equal NUL-terminated portions compare prefix byte lengths).
   Absent values sort last in both directions.
   Select Fields with declared `options.choices` sort in declared order, then
   undeclared values `NOCASE`, then absent.
@@ -173,22 +174,22 @@ and the Page shape are in the same file.
   anchor on an Item the Grant cannot read and a plain encoding would hand
   that Item's sort values and ULID to the Agent. Plaintext: canonical JSON
   array of the last examined row's keys (group key, sort values, `sort`,
-  `id`, each `null` or its JSON value); text components hold at most their first
-  256 bytes, cut at a UTF-8 boundary, and at most 384 encoded JSON bytes so
-  control-character escaping cannot exceed the token bound. SQL retains full
-  text order. A possibly truncated component is recovered by the sealed Item
-  identity in the trusted snapshot and its stored prefix is checked. Applying
-  only substr in the keyset comparison cannot preserve full order when suffix
-  order disagrees with manual order, even with `sort, id` tie-breakers.
-  Short components continue without needing the anchor row. A deleted or
-  prefix-modified possibly truncated anchor requires a restart; edits solely
-  after the stored prefix cannot be distinguished from its original suffix.
+  `id`, each `null` or its JSON value, with strings losslessly encoded as
+  unpadded URL-safe base64 to avoid control-character escape expansion).
+  Every text sort key is compared by its first 256 bytes (cut at a UTF-8
+  boundary) in the order, the keyset comparison, and the oracle; values
+  identical for 256 bytes are ordered by the remaining keys and `sort, id`;
+  the Cursor stores exactly that prefix, so it is self-contained. SQL uses
+  deterministic `mrlstr_prefix(text, 256)` with the same Rust boundary helper.
+  No anchor lookup is needed after an Item is deleted or edited. Non-text
+  components, including manual Sort and identity, remain unchanged.
   The plaintext is then sealed with ChaCha20-Poly1305 (XChaCha
   variant, random 24-byte nonce) under a per-process 32-byte secret created
   at `Index::open` and held by the `ReaderFactory`; the associated data is the SHA-256 of the canonical JSON
   of (Space ULID, List ULID, filter, sort, group_by; `limit` excluded). The
   token is unpadded URL-safe base64 of nonce plus ciphertext, at most 4 KiB
-  by construction. A Cursor presented with a different request, from an
+  for bounded components; an exceptionally long hand-edited manual Sort
+  that exceeds this bound is rejected, never truncated. A Cursor presented with a different request, from an
   earlier process, or that does not authenticate is
   `Validation("cursor does not match this query; restart the query")`.
   Cursors therefore do not survive an app restart; a per-Profile key file

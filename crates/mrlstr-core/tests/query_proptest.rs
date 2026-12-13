@@ -138,6 +138,20 @@ fn data(seed: u16, mask: u16) -> Value {
             value[name] = v;
         }
     }
+    if seed.is_multiple_of(3) {
+        let prefix = if seed.is_multiple_of(2) {
+            "x".repeat(300)
+        } else {
+            format!("{}€", "x".repeat(255))
+        };
+        let text = format!("{prefix}{}", seed % 7);
+        value["title"] = json!(text);
+        for name in ["text", "url"] {
+            if !value[name].is_null() {
+                value[name] = json!(text);
+            }
+        }
+    }
     value
 }
 

@@ -331,6 +331,112 @@ fn manual_sort_is_binary_and_a_deleted_short_anchor_still_continues() -> TestRes
 }
 
 #[test]
+fn manual_sort_longer_than_the_text_prefix_is_not_truncated() -> TestResult {
+    let prefix = "a".repeat(300);
+    let f = QueryFixture::new(
+        &[
+            json!({"sort":format!("{prefix}z")}),
+            json!({"sort":format!("{prefix}a")}),
+        ],
+        false,
+        true,
+    )?;
+    for dir in ["asc", "desc"] {
+        let request = f.request(json!({"sort":[{"field":"sort","dir":dir}],"limit":1}))?;
+        assert_eq!(
+            f.all(&request, &human_grant(), &human())?,
+            f.oracle(&request)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn title_prefix_defines_order_even_when_suffix_disagrees_with_manual_sort() -> TestResult {
+    let prefix = "x".repeat(300);
+    let f = QueryFixture::new(
+        &[
+            json!({"title":format!("{prefix}z"),"sort":"a0"}),
+            json!({"title":format!("{prefix}a"),"sort":"a9"}),
+        ],
+        false,
+        true,
+    )?;
+    for dir in ["asc", "desc"] {
+        let request = f.request(json!({"sort":[{"field":"title","dir":dir}],"limit":1}))?;
+        let expected = f.oracle(&request)?;
+        assert_eq!(expected[0].sort, "a0");
+        assert_eq!(expected[1].sort, "a9");
+        assert_eq!(f.all(&request, &human_grant(), &human())?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn multibyte_prefix_boundary_pages_and_deleted_long_anchor_continues() -> TestResult {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use chacha20poly1305::{
+        XChaCha20Poly1305, XNonce,
+        aead::{Aead, KeyInit, Payload},
+    };
+    use sha2::{Digest, Sha256};
+    let prefix = "x".repeat(255);
+    let f = QueryFixture::new(
+        &[
+            json!({"title":format!("{prefix}€z"),"sort":"a0"}),
+            json!({"title":format!("{prefix}éa"),"sort":"a9"}),
+            json!({"title":format!("{prefix}z"),"sort":"a1"}),
+        ],
+        false,
+        true,
+    )?;
+    for dir in ["asc", "desc"] {
+        let request = f.request(json!({"sort":[{"field":"title","dir":dir}],"limit":1}))?;
+        assert_eq!(
+            f.all(&request, &human_grant(), &human())?,
+            f.oracle(&request)?
+        );
+    }
+    let mut request = f.request(json!({"sort":[{"field":"title","dir":"asc"}],"limit":1}))?;
+    let expected = f.oracle(&request)?;
+    let first = f.page(request.clone())?;
+    assert_eq!(first.rows[0].item.id, expected[0].id);
+    let token = first.next_cursor.as_ref().ok_or("missing cursor")?;
+    let bytes = URL_SAFE_NO_PAD.decode(&token.0)?;
+    let aad = Sha256::digest(serde_json::to_vec(&(
+        space_id().to_string(),
+        request.list.to_string(),
+        &request.filter,
+        &request.sort,
+        &request.group_by,
+    ))?);
+    let nonce: [u8; 24] = bytes[..24].try_into()?;
+    let cipher = XChaCha20Poly1305::new_from_slice(f.reader.cursor_secret())?;
+    let plain = cipher
+        .decrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: &bytes[24..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "cannot open test cursor")?;
+    let components: Vec<serde_json::Value> = serde_json::from_slice(&plain)?;
+    assert_eq!(
+        URL_SAFE_NO_PAD.decode(components[0].as_str().ok_or("missing prefix")?)?,
+        prefix.as_bytes()
+    );
+    request.cursor = first.next_cursor;
+    let connection = rusqlite::Connection::open(f.dir.path().join("index.sqlite"))?;
+    connection.execute(
+        "DELETE FROM items WHERE space_id=?1 AND id=?2",
+        rusqlite::params![space_id().to_string(), expected[0].id.to_string()],
+    )?;
+    assert_eq!(f.all(&request, &human_grant(), &human())?, expected[1..]);
+    Ok(())
+}
+
+#[test]
 fn absent_and_long_text_keys_page_without_gaps_in_both_directions() -> TestResult {
     let prefix = "é".repeat(128);
     let f = QueryFixture::new(
@@ -612,6 +718,8 @@ fn sqlite_nul_text_semantics_match_the_oracle() -> TestResult {
             json!({"text":"a\u{0}a","sort":"a9"}),
             json!({"text":"a"}),
             json!({"text":"abc"}),
+            json!({"text":format!("a\u{0}{}z", "x".repeat(300)),"sort":"a0"}),
+            json!({"text":format!("a\u{0}{}a", "x".repeat(300)),"sort":"a9"}),
         ],
         false,
         true,

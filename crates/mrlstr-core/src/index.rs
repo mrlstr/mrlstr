@@ -156,6 +156,7 @@ impl ReaderFactory {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        crate::query::register_functions(&connection)?;
         let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if found != self.format {
             return Err(Error::Validation(format!(
@@ -304,6 +305,7 @@ impl Index {
                 std::io::Error::other(format!("cannot obtain Cursor entropy: {error}"))
             })?;
         let mut connection = Connection::open(&path)?;
+        crate::query::register_functions(&connection)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // A future disposable schema may have different dependency ordering.

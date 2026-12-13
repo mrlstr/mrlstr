@@ -40,23 +40,7 @@ pub fn items(
             if values.len() != compiled.order.len() {
                 return Err(cursor::invalid());
             }
-            let id = values
-                .last()
-                .and_then(Value::as_str)
-                .ok_or_else(cursor::invalid)?;
-            if cursor::needs_recovery(&values)? {
-                // A prefix cannot distinguish full text values with the same
-                // first 256 bytes. Recover them in the trusted snapshot.
-                let full = compiled
-                    .values(connection, id)?
-                    .ok_or_else(cursor::invalid)?;
-                if cursor::prefix(&full) != values {
-                    return Err(cursor::invalid());
-                }
-                Some(full)
-            } else {
-                Some(values)
-            }
+            Some(values)
         } else {
             None
         };
