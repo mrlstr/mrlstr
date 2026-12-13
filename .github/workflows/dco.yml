@@ -1,0 +1,35 @@
+name: DCO
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  dco:
+    # The job name is the required status check context on the main ruleset.
+    name: DCO
+    runs-on: ubuntu-24.04
+    steps:
+      # pull_request_target runs the base branch's workflow and checks out the
+      # base branch, so the script below is the trusted copy on main. The pull
+      # request's commits are fetched for their metadata only and nothing from
+      # them is checked out or executed.
+      # checkout v6 and later can fetch SHA-256 repositories.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Fetch pull request commits
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+      - name: Check sign-off on pull request commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python scripts/dco-check.py
