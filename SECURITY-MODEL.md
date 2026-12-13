@@ -50,7 +50,7 @@ flowchart LR
   B -- token --> K
   H --> M
   M -- AgentSession + Grant --> C
-  UI -- 10 Tauri commands --> C
+  UI -- 12 Tauri commands --> C
   C --> G
   C --> S
   H -. writes on start, deletes on stop .-> D
@@ -66,7 +66,7 @@ Boundaries, from least to most trusted:
    constructs a Grant, never opens `grants.db`, and never passes `None` to
    `space::open`. Core checks the Space boundary and the tree-diff pathspec
    (ADR 0004), so an MCP bug cannot widen access.
-4. Desktop UI to core. The webview reaches core only through ten Tauri
+4. Desktop UI to core. The webview reaches core only through twelve Tauri
    commands listed in the capability file; no plugin is exposed; CSP unchanged.
 5. Disk. Files are protected by the operating system account boundary
    (0600/0700 on Unix, user-profile DACL on Windows).
@@ -102,7 +102,7 @@ later milestone.
 | I | Secret Field values reach an Agent | payloads omit Secret Fields; writes refused with the M9 hint | M3 T6 |
 | I | Token leaks through request tracing | tower-http `SetSensitiveRequestHeadersLayer` marks `Authorization` sensitive; no `TraceLayer` header logging; `IssuedToken` `Debug` prints `IssuedToken(******)`; the token id is never logged or audited | M3 T2, T5 |
 | D | Flooding with large or many requests | 1 MiB body cap; 500 Items per call; 20 mutating and 100 other calls per second per token; core 1 MiB per file, 16 MiB per Commit | M3 T5, T6; M1 shipped (core caps) |
-| D | Unauthenticated flood (401s, sessions, argon2id work, audit ring churn) | global pre-auth bucket of 20 requests per second; at most four concurrent argon2id verifications, others wait then 429; unauthenticated `initialize` creates no session; 401/403/429/`PAUSED` Audit Events coalesced per minute | M3 T2, T5 |
+| D | Unauthenticated flood (401s, sessions, argon2id work, audit ring churn) | bearer cache lookup first (SHA-256, constant-time comparison); a hit attaches the AgentSession and bypasses the pre-auth bucket for layers 4 and 5; only missing bearers and cache misses draw from the global 20 requests/s bucket and cold verification's four argon2id slots, others wait then 429; successful cold verification populates the cache; a cached Agent keeps its full 20/100 per-second budgets during a flood, while its first call after a cache miss may wait on the pre-auth bucket; unauthenticated `initialize` creates no session; 401/403/429/`PAUSED` Audit Events coalesced per minute | M3 T2, T5 |
 | E | Agent approves itself, re-grants, or unpauses | mutating `Agents` methods require a human Actor; no MCP tool reaches them; Paused re-checked before each core call | M3 T2, T6 |
 | E | Read Agent writes Context Entries | amended ADR 0004 gives `context/**` the Grant level, so Read cannot set or delete; test `read_grant_cannot_set_context` | M3 T6 (rule change) |
 | E | Write Agent rewrites a List by adding a manifest that reuses its ULID | the Added `_list.toml` exception applies only if no List with the same ULID exists in HEAD; test `write_grant_cannot_add_duplicate_list_ulid` | M3 T6 (rule change) |
@@ -134,7 +134,7 @@ later milestone.
 | | Threat | Mitigation | Status |
 |---|---|---|---|
 | S | Bridge sends the token to a non-loopback URL | bridge refuses unless the `mcp.json` URL scheme is `http` and the host is exactly `127.0.0.1` | M3 T12 |
-| T | Bridge alters or filters traffic | pure forwarder; recognizes only a successful `pair_complete` result | M3 T12 |
+| T | Bridge alters or filters traffic | successful HTTP responses forwarded byte for byte; HTTP failures mapped to request-id-correlated JSON-RPC errors per the spec; notifications emit nothing; recognizes only a successful `pair_complete` result for token storage | M3 T12 |
 | I | Token on disk, in config, stderr, or logs | token comes from `MRLSTR_TOKEN` or the native OS keychain; never written to files, stderr, or logs | M3 T12 |
 | I | Weak keychain backend | `keyring` with platform-native backends only; no file fallback | M3 T12 |
 | E | Bridge authorizes anything | no auth or Grant logic; the server authenticates every request | M3 T12 |
@@ -206,12 +206,13 @@ ticket owns the behavior; T13 owns the matrix and the cross-OS run.
 | Port persists in `grants.db` across restart | `port_survives_restart` | T2, T5, T13 |
 | 401 is bare: no `WWW-Authenticate` header | `unauthenticated_401_has_no_www_authenticate` | T5, T13 |
 | rmcp session bound to the token that created it | `session_bound_to_token` | T5, T13 |
-| Pre-auth bucket limits a 401 flood; Audit Events coalesce | `pre_auth_bucket_limits_401_flood` | T2, T5, T13 |
+| Pre-auth bucket limits a 401 flood; Audit Events coalesce; a cached Agent keeps full per-token throughput during the flood | `pre_auth_bucket_limits_401_flood` | T2, T5, T13 |
 | argon2id verifications capped at four concurrent | `argon2_concurrency_capped` | T5, T13 |
 | Owner-only files: 0600/0700 on Unix; Windows DACL has no `Everyone`, `Users`, or `Authenticated Users` ACE | `state_files_owner_only` | T2, T5, T13 |
 | Verification cache dropped on revoke, Grant change, pause, server stop, and ten-minute TTL; keyed by SHA-256, never the raw token | `verification_cache_invalidation` | T2, T13 |
 | Secret Fields omitted and writes refused | `secret_fields_omitted` | T6, T13 |
 | Bridge stores the token only in the keychain; `MRLSTR_TOKEN` override | `bridge_token_keychain_only` | T12 |
+| Bridge maps 401/403/413/429 and mid-session connection refusal to correlated JSON-RPC errors; notifications emit nothing; success is byte for byte; refused connection flushes before exit | `bridge_maps_http_errors_to_jsonrpc` | T12 |
 | Cold argon2id path measured, not gated | `authenticate_cold_argon2` | T2, T13 |
 | Warm round trip < 50 ms | `mcp_round_trip_warm` | T5, T13 |
 

@@ -52,7 +52,7 @@ exclusive lock on `~/.mrlstr/mcp.lock` (`std::fs::File::try_lock`, held for
 the life of the `ServerHandle`; the lock file is never deleted). A second
 app instance that cannot take the lock serves no Agents: it does not bind,
 does not write or delete `mcp.json`, opens `grants.db` read-only, and
-disables every mutating Agents command (`pairing_approve`, `pairing_deny`,
+disables every mutating Agents command (`pairing_approve`, `pairing_deny`, `pairing_deny_all`,
 `agent_create`, `agent_revoke`, `agent_set_grants`, `agents_pause`). Its
 Agents page shows state only and says that another Mr. Lister window owns
 agent connections, so no Grant change can bypass the serving instance's
@@ -120,11 +120,20 @@ pairing through the tool list and error hints, not through HTTP auth
 negotiation, so no client is prompted into OAuth discovery. On success the layer inserts
 `Arc<AgentSession>` into the request extensions.
 
-Before any token work, layer 3 applies one global pre-auth token bucket of
-20 requests per second and allows at most four concurrent argon2id
-verifications; a request that finds no free verification slot waits for
-one, then gets 429. An unauthenticated `initialize` creates no rmcp session;
-a session is created only once a bearer verifies.
+Before cold token verification, layer 3 checks any presented bearer in the
+verification cache, keyed by SHA-256 of the presented token with a
+constant-time digest comparison. A hit attaches the `Arc<AgentSession>` and
+proceeds to layers 4 and 5 without touching the pre-auth bucket. Only requests
+with no bearer or a cache miss draw from the global pre-auth bucket of
+20 requests per second; cold verification is limited to four concurrent
+argon2id slots. A request that finds no free verification slot waits for
+one, then gets 429. A successful cold verification populates the cache.
+An unauthenticated flood cannot reduce a paired Agent's 20 mutating and
+100 other per-second budgets once that Agent has made one successful call
+in the last ten minutes and its cache entry remains valid. The first call
+after a cache miss may wait on the pre-auth bucket. An unauthenticated
+`initialize` creates no rmcp session; a session is created only once a bearer
+verifies.
 
 Layer 4, while Paused, answers every `tools/call` (pairing tools included),
 `resources/read`, and `prompts/get` from the peeked `id` with `PAUSED`.
@@ -498,10 +507,13 @@ Propose (D5): a write tool under a Propose Grant returns `LEVEL_TOO_LOW`
 with hint "Proposals arrive in M4" before core is called; core's own
 `Permission { level: Propose }` maps the same way.
 
-`confirm_deletes` (D11c): `delete_items` and `context_delete` in a Space with
-`confirm_deletes` return `CONFIRMATION_REQUIRED` (hint "the user must delete
-these in Mr. Lister"). There is no Agent-side override. M5 Space creation
-defaults `confirm_deletes` on; the M3 dogfood and test harness set it `true`.
+`confirm_deletes` (D11c): only `delete_items` in a Space with
+`confirm_deletes` returns `CONFIRMATION_REQUIRED` (hint "the user must delete
+these in Mr. Lister"). There is no Agent-side override. Context Entries are
+Agent scratch with TTLs (DECISIONS #12), so `context_delete` never requires
+confirmation; core's `context::delete` keeps `deletes_confirmed` set.
+M5 Space creation defaults `confirm_deletes` on; the M3 dogfood and test
+harness set it `true`.
 
 Limits (D10): at most 500 Items or ids per batch tool call (`VALIDATION`);
 1 MiB request body (413); 20 mutating and 100 other calls per second per
@@ -640,8 +652,10 @@ In: `space`. Out: `entries[] {key, author, updated, expires?, preview}`
 
 ### `context_delete`
 In: `space`, `key`. Out: `batch`, `commit`. Level: Write, through the
-Grant level on `context/<key>.md`. Errors: `CONFIRMATION_REQUIRED`,
-`NOT_FOUND`, `LEVEL_TOO_LOW` (Read or Propose Grant).
+Grant level on `context/<key>.md`. Context Entries are Agent scratch with
+TTLs (DECISIONS #12), so this tool never requires confirmation; core's
+`context::delete` keeps `deletes_confirmed` set. Errors: `NOT_FOUND`,
+`LEVEL_TOO_LOW` (Read or Propose Grant).
 
 ### Resources and prompt
 
@@ -708,22 +722,39 @@ and the host is exactly `127.0.0.1`.
 
 The bridge recognizes exactly one payload: a successful `pair_complete`
 result, whose `token` it stores in the keychain and then sends as the bearer.
-It has no auth, Grant, or tool logic otherwise. A 401 is passed through
-unchanged. A missing discovery file or refused connection yields one
+It has no auth, Grant, or tool logic otherwise. Successful HTTP responses
+are forwarded byte for byte. HTTP failures are mapped to JSON-RPC error
+responses correlated to the request id the bridge forwarded:
+
+| HTTP failure | Error code | Message | Data |
+|---|---|---|---|
+| 401 | -32001 | Not paired | `{"code":"NOT_PAIRED"}` |
+| 403 | -32002 | Forbidden origin | `{"code":"FORBIDDEN_ORIGIN"}` |
+| 413 | -32003 | Payload too large | `{"code":"PAYLOAD_TOO_LARGE"}` |
+| 429 | -32004 | Rate limited | `{"code":"RATE_LIMITED"}` |
+| Connection refused mid-session | -32005 | Mr. Lister is not running | `{"code":"NOT_RUNNING"}` |
+
+403 is reachable only if the bridge itself is misconfigured. On a refused
+connection mid-session, the bridge flushes the error response and exits
+non-zero. For a notification (no id), it emits nothing, including on failure.
+A missing discovery file or refused connection at startup yields one
 stdio-side error "Mr. Lister is not running" and a non-zero exit. The token
 is never written to stderr, logs, or files.
 
 ## Desktop IPC and the Agents page
 
-Ten Tauri commands, each a thin call into `core::agents` with the human
-Actor of the served Profile:
+Twelve Tauri commands, each a thin call into core with the human
+Actor of the served Profile. Agents commands call `core::agents`;
+`spaces_list` calls `space::list` to supply the approve card's Space catalog:
 
 | Command | Returns |
 |---|---|
 | `agents_list()` | Agents with name, instance, created, last_used, Grants |
 | `pairing_requests_list()` | pending requests, newest first |
+| `spaces_list()` | `[{id, name, slug, read_only}]` via `space::list` with the human Actor |
 | `pairing_approve(request_id, grants[])` | Pairing Code |
-| `pairing_deny(request_id)` | () |
+| `pairing_deny(request_id)` | (); calls `Agents::deny`, pending only |
+| `pairing_deny_all()` | (); calls `Agents::deny_all`, moves pending and approved requests to denied |
 | `agent_create(name, instance, grants[])` | raw Agent Token |
 | `agent_revoke(agent_id)` | () |
 | `agent_set_grants(agent_id, grants[])` | () |
@@ -733,15 +764,18 @@ Actor of the served Profile:
 
 `grants[]` is `[{space_id, level: "read" | "write"}]`. `build.rs` declares
 exactly these commands in the app manifest, and
-`capabilities/default.json` lists exactly their ten `allow-*` permissions;
+`capabilities/default.json` lists exactly their twelve `allow-*` permissions;
 no plugin permissions are added and the CSP is unchanged. The frontend never
 receives a hash, salt, or stored secret; the raw token and the Pairing Code
 are held for one render and dropped. The page polls `pairing_requests_list`
 every two seconds while visible, lists pending requests newest first with
 Deny all, announces the Pairing Code in an `aria-live="polite"` region (A0),
 and is fully keyboard reachable. In a second instance that does not hold
-`mcp.lock`, the six mutating commands are disabled and the page shows state
-only.
+`mcp.lock`, the seven mutating commands (`pairing_approve`, `pairing_deny`,
+`pairing_deny_all`, `agent_create`, `agent_revoke`, `agent_set_grants`,
+`agents_pause`) are disabled and the page shows state only. The five
+read-only commands (`agents_list`, `pairing_requests_list`, `spaces_list`,
+`audit_recent`, `server_status`) remain allowed in a second instance.
 
 ## File permissions
 
@@ -808,7 +842,8 @@ is in [SECURITY-MODEL.md](../../SECURITY-MODEL.md#verified-in-tests).
 | `unauthenticated_401_has_no_www_authenticate` | Missing, malformed, and revoked tokens get 401 `{"code":"NOT_PAIRED"}` with no `WWW-Authenticate` header |
 | `verification_cache_invalidation` | Cache dropped on revoke, Grant change, pause, server stop, and ten-minute TTL; keyed by SHA-256, never the raw token |
 | `bridge_token_keychain_only` | Bridge stores the token only in the keychain under `<profile>/<client>` from `mcp.json`; `MRLSTR_TOKEN` overrides |
-| `pre_auth_bucket_limits_401_flood` | Unauthenticated flood past 20 requests per second gets 429; its Audit Events coalesce to one row per code per minute with a count |
+| `bridge_maps_http_errors_to_jsonrpc` | T12: 401/403/413/429 and mid-session connection refusal map to correlated JSON-RPC errors; notifications emit nothing; success is byte for byte; refused connection flushes before exit |
+| `pre_auth_bucket_limits_401_flood` | Unauthenticated flood past 20 requests per second gets 429; its Audit Events coalesce to one row per code per minute with a count; a cached Agent keeps full per-token throughput during the flood |
 | `argon2_concurrency_capped` | At most four argon2id verifications run at once; excess requests wait, then get 429 |
 | `session_bound_to_token` | An `Mcp-Session-Id` presented with a different token gets 404; revoking the token deletes its sessions |
 | `validation_messages_carry_no_paths` | No `VALIDATION` message contains a repository or filesystem path |
