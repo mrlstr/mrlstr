@@ -130,6 +130,8 @@ pub struct Agents {
     wall: WallSource,
     #[cfg(feature = "test-seams")]
     cold_verification_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "test-seams")]
+    completion_hook: Option<Box<dyn Fn() + Send + Sync>>,
     lookups: AtomicU64,
     verifications: AtomicU64,
     cache_hits: AtomicU64,
@@ -160,7 +162,8 @@ struct CacheEntry {
 
 /// An authenticated Agent: its Actor, token id, and Grants.
 ///
-/// Only [`authenticate`] constructs one. `Debug` omits the token id, which
+/// Only [`authenticate`] and [`Agents::pair_complete`] construct one.
+/// `Debug` omits the token id, which
 /// is a rate-limit and connection key that is never logged.
 pub struct AgentSession {
     actor: Actor,
@@ -376,6 +379,8 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
         wall: Box::new(Timestamp::now),
         #[cfg(feature = "test-seams")]
         cold_verification_hook: None,
+        #[cfg(feature = "test-seams")]
+        completion_hook: None,
         lookups: AtomicU64::new(0),
         verifications: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
@@ -512,6 +517,16 @@ impl Agents {
     #[must_use]
     pub fn with_cold_verification_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.cold_verification_hook = Some(Box::new(hook));
+        self
+    }
+
+    /// Run a test hook in `pair_complete` after the code is verified and
+    /// before the Agent is written, with no connection guard held.
+    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_completion_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.completion_hook = Some(Box::new(hook));
         self
     }
 
@@ -1197,6 +1212,8 @@ mod tests {
             wall: Box::new(Timestamp::now),
             #[cfg(feature = "test-seams")]
             cold_verification_hook: None,
+            #[cfg(feature = "test-seams")]
+            completion_hook: None,
             lookups: AtomicU64::new(0),
             verifications: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),

@@ -74,17 +74,18 @@ impl Profile {
                         _file: file,
                     });
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "profile is locked by another holder",
-                        )));
-                    }
-                    std::thread::sleep(LOCK_POLL.min(deadline - now));
-                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+            // Checked before and after the sleep so no retry runs past the
+            // deadline, even when the thread wakes late.
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(held_elsewhere());
+            }
+            std::thread::sleep(LOCK_POLL.min(deadline - now));
+            if Instant::now() >= deadline {
+                return Err(held_elsewhere());
             }
         }
     }
@@ -147,6 +148,13 @@ const MANIFEST: &str = "mrlstr.toml";
 pub(crate) const LOCK_FILE: &str = "mrlstr.toml.lock";
 /// How often [`Profile::try_lock`] retries while waiting.
 const LOCK_POLL: Duration = Duration::from_millis(20);
+
+fn held_elsewhere() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "profile is locked by another holder",
+    ))
+}
 
 fn read_manifest(path: &Path) -> Result<ProfileManifest, Error> {
     let input = std::fs::read_to_string(path.join(MANIFEST)).map_err(|error| {

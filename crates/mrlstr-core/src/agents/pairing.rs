@@ -3,8 +3,12 @@
 //!
 //! Rows live in `pairing_requests`. The stored `state` is `pending`,
 //! `approved`, `denied`, `completed`, or `locked`; `expired` is computed, so
-//! a row past `expires` and an unknown id both read as
-//! [`PairingFailure::Expired`] and cannot be told apart. The Pairing Code is
+//! a row past `expires`, a denied or completed row, and an unknown id all
+//! return the same [`PairingFailure::Expired`] with no attempt charged and no
+//! Audit Event; only the returned value is equalized, not timing. Every
+//! check of `expires` and of Paused happens inside the IMMEDIATE transaction
+//! that writes, so a call that waited for the writer cannot act on a stale
+//! clock or on a Pause it raced. The Pairing Code is
 //! generated only at approval, handed only to the approving human, and stored
 //! only as a salted SHA-256; no method returns it to an Agent.
 //!
@@ -154,10 +158,6 @@ impl Agents {
             return Err(Error::Paused);
         }
         validate_input(&input)?;
-        let now = self.wall_now();
-        let expires = now
-            .checked_add(PAIRING_TTL_SIGNED)
-            .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         let mut id = [0_u8; REQUEST_ID_BYTES];
         token::fill(&mut id)?;
         let request_id = token::base32(&id).as_str().to_owned();
@@ -168,6 +168,11 @@ impl Agents {
         } = input;
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        refuse_paused(&transaction)?;
+        let now = self.wall_now();
+        let expires = now
+            .checked_add(PAIRING_TTL_SIGNED)
+            .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         if let Ok(cutoff) = now.checked_sub(PURGE_AFTER) {
             transaction.execute(
                 "DELETE FROM pairing_requests WHERE expires < ?1",
@@ -228,8 +233,8 @@ impl Agents {
     /// # Errors
     /// [`Error::Index`] for SQLite failures, [`Error::Validation`] for a corrupt row.
     pub fn pairing_requests(&self) -> Result<Vec<PairingRequestSummary>, Error> {
-        let now = stamp(self.wall_now());
         let connection = self.connection();
+        let now = stamp(self.wall_now());
         let mut statement = connection.prepare(
             "SELECT id, name, instance, client_hint, created, expires, state
              FROM pairing_requests
@@ -302,9 +307,9 @@ impl Agents {
             })
             .collect();
         let grants_json = serde_json::to_string(&stored)?;
-        let now = stamp(self.wall_now());
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = stamp(self.wall_now());
         let changed = transaction.execute(
             "UPDATE pairing_requests
              SET state = 'approved', code_hash = ?1, code_salt = ?2, grants_json = ?3
@@ -327,9 +332,9 @@ impl Agents {
     /// not pending; [`Error::Index`] for SQLite failures.
     pub fn deny(&self, request: &str, actor: &Actor) -> Result<(), Error> {
         require_human(actor)?;
-        let now = stamp(self.wall_now());
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = stamp(self.wall_now());
         let changed = transaction.execute(
             "UPDATE pairing_requests SET state = 'denied'
              WHERE id = ?1 AND state = 'pending' AND expires > ?2",
@@ -349,9 +354,9 @@ impl Agents {
     /// [`Error::Permission`] for an Agent Actor, [`Error::Index`] for SQLite failures.
     pub fn deny_all(&self, actor: &Actor) -> Result<usize, Error> {
         require_human(actor)?;
-        let now = stamp(self.wall_now());
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = stamp(self.wall_now());
         let changed = transaction.execute(
             "UPDATE pairing_requests SET state = 'denied'
              WHERE state IN ('pending', 'approved') AND expires > ?1",
@@ -378,7 +383,8 @@ impl Agents {
     /// `code` is six digits, with one space allowed anywhere. A malformed
     /// code or request id costs no attempt. Completion is one conditional
     /// `UPDATE`, so of two callers presenting the right code the second gets
-    /// `Expired` and no second Agent.
+    /// `Expired` and no second Agent. Paused is checked again inside both
+    /// transactions, so a Pause raised while argon2id runs still refuses.
     ///
     /// # Errors
     /// [`Error::Paused`] while Paused; [`Error::Validation`] for a malformed
@@ -400,11 +406,17 @@ impl Agents {
         let approved = self.check_code(request, &code)?;
         // argon2id runs with no connection guard held, as in `authenticate`.
         let generated = token::generate()?;
+        #[cfg(feature = "test-seams")]
+        if let Some(hook) = &self.completion_hook {
+            hook();
+        }
         let agent_id = Ulid::generate();
-        let created = self.wall_now().to_string();
-        let now = stamp(self.wall_now());
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        refuse_paused(&transaction)?;
+        let wall = self.wall_now();
+        let created = wall.to_string();
+        let now = stamp(wall);
         transaction.execute(
             "INSERT INTO agents (id, name, instance, client_hint, created) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -471,9 +483,10 @@ impl Agents {
     /// Both outcomes commit: a wrong code must count even though the call
     /// fails.
     fn check_code(&self, request: &str, code: &str) -> Result<ApprovedRequest, Error> {
-        let now = self.wall_now();
         let mut connection = self.connection();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        refuse_paused(&transaction)?;
+        let now = self.wall_now();
         let row = transaction
             .query_row(
                 "SELECT state, expires, code_hash, code_salt, attempts, grants_json,
@@ -582,6 +595,25 @@ fn charge_attempt(
         }
     })
 }
+/// Refuse inside a transaction when the Profile is Paused, so the check
+/// and the write cannot straddle a Pause. Reads the same `settings` row as
+/// [`Agents::is_paused`]: absent means not Paused, an unreadable row refuses.
+fn refuse_paused(transaction: &Transaction<'_>) -> Result<(), Error> {
+    let paused: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'paused'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Paused)?;
+    if paused.as_deref() == Some("1") {
+        Err(Error::Paused)
+    } else {
+        Ok(())
+    }
+}
+
 /// Six digits, uniform over `000000` to `999999`, by rejection sampling.
 fn generate_code() -> Result<Zeroizing<String>, Error> {
     loop {

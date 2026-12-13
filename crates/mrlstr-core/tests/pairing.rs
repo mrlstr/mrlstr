@@ -642,6 +642,54 @@ fn approve_validates_grants_and_keeps_the_request_pending() -> TestResult {
 }
 
 #[test]
+fn pause_during_completion_refuses() -> TestResult {
+    let setup = setup(1)?;
+    let pauser = setup.agents()?;
+    let (approved, code) = setup.approved(&pauser)?;
+    let human = setup.human();
+    let pauser = Arc::new(pauser);
+    let agents = {
+        let pauser = Arc::clone(&pauser);
+        setup.agents()?.with_completion_hook(move || {
+            pauser
+                .set_paused(true, &human)
+                .expect("pause from the hook");
+        })
+    };
+    assert!(matches!(
+        agents.pair_complete(&approved, &code),
+        Err(Error::Paused)
+    ));
+    assert_eq!(pauser.list()?.len(), 0);
+    let (state, attempts): (String, i64) = setup.second_connection()?.query_row(
+        "SELECT state, attempts FROM pairing_requests WHERE id = ?1",
+        [&approved],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((state.as_str(), attempts), ("approved", 0));
+    pauser.set_paused(false, &setup.human())?;
+    pauser.pair_complete(&approved, &code)?;
+    Ok(())
+}
+
+#[test]
+fn expiry_during_completion_refuses() -> TestResult {
+    let setup = setup(1)?;
+    let clock = Arc::clone(&setup.clock);
+    let agents = setup.agents()?.with_completion_hook(move || {
+        let mut now = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *now += SignedDuration::try_from(PAIRING_TTL).expect("short duration");
+    });
+    let (approved, code) = setup.approved(&agents)?;
+    assert!(is_expired(&agents.pair_complete(&approved, &code)));
+    assert_eq!(agents.list()?.len(), 0);
+    assert!(is_expired(&agents.pair_complete(&approved, &code)));
+    Ok(())
+}
+
+#[test]
 fn approved_request_survives_restart() -> TestResult {
     let setup = setup(1)?;
     let (approved, code) = {
