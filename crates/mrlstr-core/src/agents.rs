@@ -15,6 +15,8 @@
 //! and [`Agents::clear_cache`].
 //! Grant changes leave an in-flight session snapshot unchanged until its next
 //! authenticate; `ensure_live` rechecks only revocation and Paused.
+//! Agent-initiated pairing ([`Agents::pair_request`] through
+//! [`Agents::pair_complete`]) lives in the `pairing` submodule.
 //!
 //! Every mutating method that changes who may do what ([`Agents::create`],
 //! [`Agents::revoke`], [`Agents::set_grants`], [`Agents::set_paused`]) takes
@@ -35,12 +37,21 @@
 //! | `GRANTS_CHANGED` | A human replaced an Agent's Grants |
 //! | `PAUSE_ON` | A human Paused the Profile |
 //! | `PAUSE_OFF` | A human resumed the Profile |
+//! | `PAIRING_APPROVED` | A human approved a Pairing Request |
+//! | `PAIRING_DENIED` | A human denied Pairing Requests (`count` for Deny all) |
+//! | `PAIRING_LOCKED` | Five wrong Pairing Codes locked a request |
 //!
 //! No Audit Event holds an Agent Token, a token id, a Pairing Code, or Item
 //! content; `tool` is one of the 18 MCP tool names or `other`.
 
+mod pairing;
 mod schema;
 mod token;
+
+pub use pairing::{
+    PAIRING_ATTEMPTS, PAIRING_INTERVAL, PAIRING_TTL, PENDING_MAX, PairingCode,
+    PairingRequestSummary, PairingState, PairingTicket,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -93,18 +104,22 @@ pub const TOOLS: [&str; 18] = [
     "context_delete",
 ];
 const COALESCED: [&str; 4] = ["401", "403", "429", "PAUSED"];
-const MODULE_CODES: [&str; 5] = [
+const MODULE_CODES: [&str; 8] = [
     "AGENT_CREATED",
     "AGENT_REVOKED",
     "GRANTS_CHANGED",
     "PAUSE_ON",
     "PAUSE_OFF",
+    "PAIRING_APPROVED",
+    "PAIRING_DENIED",
+    "PAIRING_LOCKED",
 ];
 const LAST_USED_GRANULARITY: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
 const NAME_MAX: usize = 64;
 const CLIENT_HINT_MAX: usize = 128;
 
 type TimeSource = Box<dyn Fn() -> Instant + Send + Sync>;
+type WallSource = Box<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// The Agents store of one Profile; open it once and share it.
 pub struct Agents {
@@ -112,8 +127,11 @@ pub struct Agents {
     cache: Mutex<Cache>,
     data: PathBuf,
     now: TimeSource,
+    wall: WallSource,
     #[cfg(feature = "test-seams")]
     cold_verification_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "test-seams")]
+    completion_hook: Option<Box<dyn Fn() + Send + Sync>>,
     lookups: AtomicU64,
     verifications: AtomicU64,
     cache_hits: AtomicU64,
@@ -144,7 +162,8 @@ struct CacheEntry {
 
 /// An authenticated Agent: its Actor, token id, and Grants.
 ///
-/// Only [`authenticate`] constructs one. `Debug` omits the token id, which
+/// Only [`authenticate`] and [`Agents::pair_complete`] construct one.
+/// `Debug` omits the token id, which
 /// is a rate-limit and connection key that is never logged.
 pub struct AgentSession {
     actor: Actor,
@@ -357,8 +376,11 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
         cache: Mutex::new(Cache::default()),
         data: profile.paths().data.clone(),
         now: Box::new(Instant::now),
+        wall: Box::new(Timestamp::now),
         #[cfg(feature = "test-seams")]
         cold_verification_hook: None,
+        #[cfg(feature = "test-seams")]
+        completion_hook: None,
         lookups: AtomicU64::new(0),
         verifications: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
@@ -498,6 +520,16 @@ impl Agents {
         self
     }
 
+    /// Run a test hook in `pair_complete` after the code is verified and
+    /// before the Agent is written, with no connection guard held.
+    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_completion_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.completion_hook = Some(Box::new(hook));
+        self
+    }
+
     /// Replace the monotonic time source used for cache TTLs.
     ///
     /// A test seam only: production code keeps the default `Instant::now`.
@@ -506,6 +538,17 @@ impl Agents {
     #[must_use]
     pub fn with_time_source(mut self, now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         self.now = Box::new(now);
+        self
+    }
+
+    /// Replace the wall clock used for Pairing Request creation and expiry.
+    ///
+    /// A test seam only: production code keeps the default `Timestamp::now`.
+    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_wall_clock(mut self, now: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
+        self.wall = Box::new(now);
         self
     }
 
@@ -1166,8 +1209,11 @@ mod tests {
             cache: Mutex::new(Cache::default()),
             data: PathBuf::new(),
             now: Box::new(Instant::now),
+            wall: Box::new(Timestamp::now),
             #[cfg(feature = "test-seams")]
             cold_verification_hook: None,
+            #[cfg(feature = "test-seams")]
+            completion_hook: None,
             lookups: AtomicU64::new(0),
             verifications: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),

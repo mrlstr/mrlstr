@@ -1,6 +1,9 @@
 //! Profile-prefixed paths; credentials and indexes stay outside space repositories.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use crate::{Actor, Author, Error, FORMAT, ProfileManifest};
 
@@ -44,6 +47,48 @@ impl Profile {
         })
     }
 
+    /// Take the Profile lock, giving up after `timeout`.
+    ///
+    /// Polls [`std::fs::File::try_lock`] until it succeeds or `timeout` has
+    /// passed, so a caller that must not block forever (the MCP server's
+    /// startup, a UI thread) can fail and report instead. A zero timeout
+    /// tries exactly once.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] with kind [`std::io::ErrorKind::WouldBlock`]
+    /// when another holder still has the lock at the deadline, and
+    /// filesystem errors if the lock file cannot be opened or locked.
+    pub fn try_lock(&self, timeout: Duration) -> Result<ProfileLock, Error> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.paths.data.join(LOCK_FILE))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(ProfileLock {
+                        data: self.paths.data.clone(),
+                        _file: file,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+            // Checked before and after the sleep so no retry runs past the
+            // deadline, even when the thread wakes late.
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(held_elsewhere());
+            }
+            std::thread::sleep(LOCK_POLL.min(deadline - now));
+            if Instant::now() >= deadline {
+                return Err(held_elsewhere());
+            }
+        }
+    }
     /// Change the manifest under the Profile lock; see [`Self::update_locked`].
     ///
     /// # Errors
@@ -90,7 +135,8 @@ impl Profile {
     }
 }
 
-/// Exclusive Profile lock; released when dropped.
+/// Exclusive Profile lock; released when dropped. Taken by
+/// [`Profile::lock`] (blocking) or [`Profile::try_lock`] (with a timeout).
 #[derive(Debug)]
 pub struct ProfileLock {
     data: PathBuf,
@@ -100,6 +146,15 @@ pub struct ProfileLock {
 const MANIFEST: &str = "mrlstr.toml";
 /// Lock file beside the Profile manifest; never a Space slug.
 pub(crate) const LOCK_FILE: &str = "mrlstr.toml.lock";
+/// How often [`Profile::try_lock`] retries while waiting.
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+fn held_elsewhere() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "profile is locked by another holder",
+    ))
+}
 
 fn read_manifest(path: &Path) -> Result<ProfileManifest, Error> {
     let input = std::fs::read_to_string(path.join(MANIFEST)).map_err(|error| {
