@@ -310,7 +310,7 @@ Signature sketches; `Result<T>` is `std::result::Result<T, Error>`.
 ```rust
 // agents: store
 pub fn open(profile: &Profile) -> Result<Agents>;
-pub fn authenticate(agents: &Agents, presented: &str) -> Result<AgentSession>;
+pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession>>; // a cache hit returns the shared handle
 impl Agents {
     pub fn ensure_live(&self, session: &AgentSession) -> Result<()>; // NotPaired or Paused
     pub fn is_paused(&self) -> bool;
@@ -882,7 +882,7 @@ to main, and runs `code-review` before merge.
 | T14 | Docs: real `skills/mrlstr/SKILL.md` (under 200 lines), `.mcp.json`, M1 spec corrections (#34 Conflict paths, `ContextInput` -> real signature), `m1-core.md` Permissions default rules updated to the amended ADR 0004, README status | light | light | T8 |
 | T15 | Dogfood (D23) and manual acceptance with Claude Code and Copilot CLI | Will + light | n/a | T11, T12 |
 
-New crates (T2, T5, T12): `argon2` 0.5, `zeroize` 1, `subtle` 2, `keyring` 3
+New crates (T2, T5, T12): `argon2` 0.6, `zeroize` 1, `subtle` 2, `keyring` 3
 (native backends only), `axum` 0.8, `rand` 0.10 direct. Provenance follows
 the S1 pattern; `argon2`, `zeroize`, `rmcp`, and `keyring` join the
 review-on-bump list in `deny.toml` comments and the Dependabot config.

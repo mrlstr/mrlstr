@@ -56,6 +56,7 @@ CREATE TABLE audit (
   path TEXT,
   count INTEGER NOT NULL DEFAULT 1
 );
+CREATE INDEX audit_coalescing ON audit (code, agent_id, at);
 CREATE TABLE settings (
   key TEXT PRIMARY KEY CHECK (key IN ('paused', 'mcp_port')),
   value TEXT NOT NULL

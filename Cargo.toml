@@ -32,7 +32,7 @@ notify = "9"
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 subtle = { version = "2", default-features = false, features = ["std"] }
-sha2 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"] }
 
 [workspace.lints.rust]

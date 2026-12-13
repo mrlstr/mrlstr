@@ -8,6 +8,9 @@ repository.workspace = true
 description = "Local domain, repository, index, and permission foundation for Mr. Lister"
 license = "MIT"
 
+[features]
+test-seams = []
+
 [dependencies]
 git2.workspace = true
 rusqlite.workspace = true
@@ -27,6 +30,7 @@ sha2.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+mrlstr-core = { path = ".", features = ["test-seams"] }
 jsonschema.workspace = true
 
 [lints]

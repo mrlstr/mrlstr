@@ -13,6 +13,8 @@
 //! from insertion and are dropped for an Agent on [`Agents::revoke`] and
 //! [`Agents::set_grants`], and for everyone on [`Agents::set_paused`]`(true)`
 //! and [`Agents::clear_cache`].
+//! Grant changes leave an in-flight session snapshot unchanged until its next
+//! authenticate; `ensure_live` rechecks only revocation and Paused.
 //!
 //! Every mutating method that changes who may do what ([`Agents::create`],
 //! [`Agents::revoke`], [`Agents::set_grants`], [`Agents::set_paused`]) takes
@@ -91,6 +93,13 @@ pub const TOOLS: [&str; 18] = [
     "context_delete",
 ];
 const COALESCED: [&str; 4] = ["401", "403", "429", "PAUSED"];
+const MODULE_CODES: [&str; 5] = [
+    "AGENT_CREATED",
+    "AGENT_REVOKED",
+    "GRANTS_CHANGED",
+    "PAUSE_ON",
+    "PAUSE_OFF",
+];
 const LAST_USED_GRANULARITY: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
 const NAME_MAX: usize = 64;
 const CLIENT_HINT_MAX: usize = 128;
@@ -141,6 +150,12 @@ pub struct AgentSession {
     grants: Vec<Grant>,
     issued: Instant,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Agents>();
+    assert_send_sync::<AgentSession>();
+};
 
 impl AgentSession {
     /// `Actor::Agent { id, name }` for attribution and Grant binding.
@@ -261,6 +276,9 @@ pub struct AuditEvent {
     /// The Space involved, if any.
     pub space: Option<Ulid>,
     /// A repository-relative path, only when the Agent had Read on it.
+    /// The caller must check that the Agent's Grant gives at least Read on
+    /// this path; T6's dispatcher owns that disclosure check, which core
+    /// cannot verify here.
     pub path: Option<String>,
     /// Coalesced repeats; at least one.
     pub count: u32,
@@ -293,7 +311,7 @@ impl AuditEvent {
 /// [`Error::Index`] for SQLite failures.
 pub fn open(profile: &Profile) -> Result<Agents, Error> {
     let state = &profile.paths().state;
-    create_private_dir(state)?;
+    crate::profile::create_private_dir(state)?;
     let path = state.join(GRANTS_DB);
     create_private_file(&path)?;
     let mut connection = Connection::open(&path)?;
@@ -310,18 +328,6 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
         verifications: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
     })
-}
-
-fn create_private_dir(path: &Path) -> Result<(), Error> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)?;
-    // The index may have created this directory first with the default mode.
-    #[cfg(unix)]
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    Ok(())
 }
 
 fn create_private_file(path: &Path) -> Result<(), Error> {
@@ -348,7 +354,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
     let digest = token::digest(presented);
     let epoch = {
         let mut cache = agents.cache();
-        if let Some(session) = agents.cached(&mut cache, &digest) {
+        if let Some(session) = agents.cached(&mut cache, &digest, parsed.id) {
             agents.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(session);
         }
@@ -386,7 +392,8 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
     let session = {
         let connection = agents.connection();
         let grants = grants_of(&connection, agent_id)?;
-        touch_last_used(&connection, parsed.id, row.last_used.as_deref())?;
+        // Activity metadata is best-effort and must not reject a verified token.
+        let _ = touch_last_used(&connection, parsed.id, row.last_used.as_deref());
         Arc::new(AgentSession {
             actor: Actor::Agent {
                 id: agent_id,
@@ -449,6 +456,7 @@ impl Agents {
     ///
     /// A test seam only: production code keeps the default `Instant::now`.
     #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
     #[must_use]
     pub fn with_time_source(mut self, now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         self.now = Box::new(now);
@@ -457,6 +465,7 @@ impl Agents {
 
     /// Test counters: (cache hits, token row lookups, argon2id verifications).
     #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
     pub fn counters(&self) -> (u64, u64, u64) {
         (
             self.cache_hits.load(Ordering::Relaxed),
@@ -467,6 +476,7 @@ impl Agents {
 
     /// Test view of the verification cache keys.
     #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
     pub fn cache_keys(&self) -> Vec<[u8; 32]> {
         self.cache().entries.keys().copied().collect()
     }
@@ -483,25 +493,21 @@ impl Agents {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cached(&self, cache: &mut Cache, digest: &[u8; 32]) -> Option<Arc<AgentSession>> {
-        // Keyed by digest so the raw token never sits in memory beyond the
-        // request; each candidate is compared in constant time.
-        let key = *cache
-            .entries
-            .keys()
-            .find(|key| bool::from(key.ct_eq(digest)))?;
+    fn cached(
+        &self,
+        cache: &mut Cache,
+        digest: &[u8; 32],
+        token_id: &str,
+    ) -> Option<Arc<AgentSession>> {
+        let (key, entry) = cache.entries.get_key_value(digest)?;
+        // The spec requires constant-time comparison of the stored digest
+        // against presented material even after the hash-table lookup.
+        let matches = bool::from(key.ct_eq(digest)) && entry.session.token_id() == token_id;
         let now = (self.now)();
-        let live = cache
-            .entries
-            .get(&key)
-            .is_some_and(|entry| now.saturating_duration_since(entry.inserted) < CACHE_TTL);
-        if live {
-            cache
-                .entries
-                .get(&key)
-                .map(|entry| Arc::clone(&entry.session))
+        if matches && now.saturating_duration_since(entry.inserted) < CACHE_TTL {
+            Some(Arc::clone(&entry.session))
         } else {
-            cache.entries.remove(&key);
+            cache.entries.remove(digest);
             None
         }
     }
@@ -567,15 +573,19 @@ impl Agents {
                 &transaction,
                 &AuditEvent::now(if paused { "PAUSE_ON" } else { "PAUSE_OFF" }),
             )?;
+            if paused {
+                self.clear_cache();
+            }
             transaction.commit()?;
-        }
-        if paused {
-            self.clear_cache();
+            if paused {
+                self.clear_cache();
+            }
         }
         Ok(())
     }
 
     /// Every Agent, revoked ones included with `revoked_at` set, oldest first.
+    /// A desktop IPC surface that must never be reachable from an MCP tool.
     ///
     /// # Errors
     /// [`Error::Index`] for SQLite failures, [`Error::Validation`] for a corrupt row.
@@ -673,7 +683,8 @@ impl Agents {
 
     /// Revoke an Agent and its Agent Token in one transaction.
     ///
-    /// Revoking a revoked Agent keeps the first `revoked_at` and succeeds.
+    /// Revoking a revoked Agent keeps the first `revoked_at`, succeeds, and
+    /// writes no second Audit Event.
     ///
     /// # Errors
     /// [`Error::Permission`] for an Agent Actor, [`Error::NotFound`] for an
@@ -685,6 +696,17 @@ impl Agents {
             let id = agent.to_string();
             let mut connection = self.connection();
             let transaction = connection.transaction()?;
+            let revoked = transaction
+                .query_row(
+                    "SELECT revoked_at FROM agents WHERE id = ?1",
+                    [&id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            if revoked.is_some() {
+                return Ok(());
+            }
             let found = transaction.execute(
                 "UPDATE agents SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
                 params![now, id],
@@ -703,9 +725,10 @@ impl Agents {
                     ..AuditEvent::now("AGENT_REVOKED")
                 },
             )?;
+            self.drop_agent(agent);
             transaction.commit()?;
+            self.drop_agent(agent);
         }
-        self.drop_agent(agent);
         Ok(())
     }
 
@@ -713,7 +736,7 @@ impl Agents {
     ///
     /// # Errors
     /// [`Error::Permission`] for an Agent Actor, [`Error::NotFound`] for an
-    /// unknown Agent, [`Error::Validation`] as for [`Self::create`], and
+    /// unknown Agent, [`Error::Validation`] for a revoked Agent or as for [`Self::create`], and
     /// filesystem, repository, or SQLite errors. On error no Grant changes.
     pub fn set_grants(
         &self,
@@ -722,20 +745,21 @@ impl Agents {
         actor: &Actor,
     ) -> Result<(), Error> {
         require_human(actor)?;
-        self.validate_grants(grants, actor)?;
         {
             let mut connection = self.connection();
             let transaction = connection.transaction()?;
-            let exists = transaction
+            let revoked = transaction
                 .query_row(
-                    "SELECT 1 FROM agents WHERE id = ?1",
+                    "SELECT revoked_at FROM agents WHERE id = ?1",
                     [agent.to_string()],
-                    |_| Ok(()),
+                    |row| row.get::<_, Option<String>>(0),
                 )
-                .optional()?;
-            if exists.is_none() {
-                return Err(Error::NotFound);
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            if revoked.is_some() {
+                return Err(Error::Validation("agent is revoked".into()));
             }
+            self.validate_grants(grants, actor)?;
             transaction.execute(
                 "DELETE FROM grants WHERE agent_id = ?1",
                 [agent.to_string()],
@@ -748,22 +772,31 @@ impl Agents {
                     ..AuditEvent::now("GRANTS_CHANGED")
                 },
             )?;
+            self.drop_agent(agent);
             transaction.commit()?;
+            self.drop_agent(agent);
         }
-        self.drop_agent(agent);
         Ok(())
     }
 
     /// Record an Audit Event, coalescing floods, then trim the ring.
     ///
+    /// The caller may set `path` only when the Agent's Grant gives at least
+    /// Read on it, per the permission-boundary disclosure rules. T6's
+    /// dispatcher owns that check; core cannot verify it here without a Grant.
+    ///
     /// # Errors
     /// [`Error::Validation`] for a code that is not 1 to 32 characters of
-    /// `A-Z`, `0-9`, and `_`, or a zero count; [`Error::Index`] for SQLite failures.
+    /// `A-Z`, `0-9`, and `_`, a module-owned security-action code, or a zero
+    /// count; [`Error::Index`] for SQLite failures.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "callers hand the event over; the store keeps no reference to it"
     )]
     pub fn record(&self, event: AuditEvent) -> Result<(), Error> {
+        if MODULE_CODES.contains(&event.code.as_str()) {
+            return Err(Error::Validation("audit code is module-owned".into()));
+        }
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
         record_in(&transaction, &event)?;
@@ -772,6 +805,7 @@ impl Agents {
     }
 
     /// The newest Audit Events, newest first; `limit` is clamped to 100.
+    /// A desktop IPC surface that must never be reachable from an MCP tool.
     ///
     /// # Errors
     /// [`Error::Index`] for SQLite failures, [`Error::Validation`] for a corrupt row.
@@ -1083,5 +1117,41 @@ mod tests {
         for bad in ["", "paused", "A B", &"A".repeat(33)] {
             assert!(validate_code(bad).is_err());
         }
+    }
+
+    #[test]
+    fn cache_hit_requires_token_id_binding() -> Result<(), Error> {
+        let agents = Agents {
+            connection: Mutex::new(Connection::open_in_memory()?),
+            cache: Mutex::new(Cache::default()),
+            data: PathBuf::new(),
+            now: Box::new(Instant::now),
+            lookups: AtomicU64::new(0),
+            verifications: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+        };
+        let digest = [0; 32];
+        let session = Arc::new(AgentSession {
+            actor: Actor::Agent {
+                id: Ulid::generate(),
+                name: "Scout".into(),
+            },
+            token_id: "stored-id".into(),
+            grants: vec![],
+            issued: Instant::now(),
+        });
+        let mut cache = agents.cache();
+        cache.entries.insert(
+            digest,
+            CacheEntry {
+                session: Arc::clone(&session),
+                inserted: Instant::now(),
+            },
+        );
+        let hit = agents.cached(&mut cache, &digest, "stored-id");
+        assert!(hit.is_some_and(|hit| Arc::ptr_eq(&hit, &session)));
+        assert!(agents.cached(&mut cache, &digest, "different-id").is_none());
+        assert_eq!(cache.entries.len(), 0);
+        Ok(())
     }
 }

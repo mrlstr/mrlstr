@@ -29,7 +29,32 @@ impl Setup {
     }
 
     fn agents(&self) -> TestResult<Agents> {
-        Ok(agents::open(&self.profile)?)
+        let agents = agents::open(&self.profile)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&self.profile.paths().state)?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(
+                    self.profile
+                        .paths()
+                        .state
+                        .parent()
+                        .ok_or("missing parent")?
+                )?
+                .permissions()
+                .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        Ok(agents)
     }
 
     fn db(&self) -> std::path::PathBuf {
@@ -52,6 +77,9 @@ fn setup(spaces: usize) -> TestResult<Setup> {
     let state = tempfile::Builder::new()
         .prefix("agents-test-")
         .tempdir_in(private)?;
+    // Profile::open maps the data basename directly under the real ~/.mrlstr.
+    // Reserve a unique cleanup path, but leave creation to agents::open.
+    std::fs::remove_dir(state.path())?;
     let data_root = tempfile::tempdir()?;
     let data = data_root
         .path()
@@ -64,6 +92,7 @@ fn setup(spaces: usize) -> TestResult<Setup> {
         },
     )?;
     assert_eq!(profile.paths().state, state.path());
+    assert!(!profile.paths().state.exists());
     let actor = Actor::human(profile.manifest());
     let mut ids = vec![];
     for n in 0..spaces {
@@ -172,6 +201,7 @@ fn token_storage_argon2id_only() -> TestResult {
         hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
         "{hash}"
     );
+    assert_eq!(hash.split('$').nth(4).map(str::len), Some(22));
     for needle in [token.as_str(), secret, id] {
         assert!(!hash.contains(needle));
     }
@@ -307,6 +337,7 @@ fn paused_refuses_every_call() -> TestResult {
     Ok(())
 }
 
+/// T2 covers audit coalescing only; T5 adds the bucket half under this name in its crate.
 #[test]
 fn pre_auth_bucket_limits_401_flood() -> TestResult {
     let setup = setup(0)?;
@@ -402,15 +433,25 @@ fn state_files_owner_only() -> TestResult {
             Path::new(&shm),
         ] {
             assert!(path.exists(), "{}", path.display());
-            let output = std::process::Command::new("icacls").arg(path).output()?;
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath '{escaped}').Access | ForEach-Object {{ $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }}"
+            );
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()?;
             assert!(
                 output.status.success(),
-                "icacls failed on {}",
+                "DACL check failed on {}",
                 path.display()
             );
             let acl = String::from_utf8_lossy(&output.stdout);
-            for broad in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
-                assert!(!acl.contains(broad), "{broad} on {}: {acl}", path.display());
+            for broad in ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"] {
+                assert!(
+                    !acl.lines().any(|sid| sid.trim() == broad),
+                    "{broad} on {}: {acl}",
+                    path.display()
+                );
             }
         }
     }
@@ -538,13 +579,82 @@ fn malformed_tokens_refused_without_lookup() -> TestResult {
         format!("mrl_{id}{secret}"),
         String::new(),
     ];
-    for bad in &malformed {
+    for (case, bad) in malformed.iter().enumerate() {
         assert!(
             matches!(authenticate(&agents, bad), Err(Error::NotPaired)),
-            "{bad:?}"
+            "malformed case {case}"
         );
     }
     assert_eq!(agents.counters(), (0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn public_record_refuses_module_owned_codes() -> TestResult {
+    let setup = setup(0)?;
+    let agents = setup.agents()?;
+    for code in [
+        "AGENT_CREATED",
+        "AGENT_REVOKED",
+        "GRANTS_CHANGED",
+        "PAUSE_ON",
+        "PAUSE_OFF",
+    ] {
+        assert!(
+            matches!(
+                agents.record(AuditEvent::now(code)),
+                Err(Error::Validation(_))
+            ),
+            "{code}"
+        );
+    }
+    assert_eq!(agents.audit_recent(100)?.len(), 0);
+    agents.set_paused(true, &setup.human())?;
+    assert_eq!(agents.audit_recent(100)?[0].code, "PAUSE_ON");
+    Ok(())
+}
+
+#[test]
+fn revoked_agent_mutations_are_idempotent_or_refused() -> TestResult {
+    let setup = setup(2)?;
+    let agents = setup.agents()?;
+    let human = setup.human();
+    let issued = agents.create(input("Scout"), &[write(setup.spaces[0])], &human)?;
+    agents.revoke(issued.agent_id, &human)?;
+    let before = agents.list()?;
+    let audit = agents.audit_recent(100)?;
+    agents.revoke(issued.agent_id, &human)?;
+    assert_eq!(agents.list()?, before);
+    assert_eq!(agents.audit_recent(100)?, audit);
+    assert!(matches!(
+        agents.set_grants(issued.agent_id, &[write(setup.spaces[1])], &human),
+        Err(Error::Validation(message)) if message == "agent is revoked"
+    ));
+    assert!(matches!(
+        agents.set_grants(issued.agent_id, &[write(Ulid::generate())], &human),
+        Err(Error::Validation(message)) if message == "agent is revoked"
+    ));
+    assert_eq!(agents.list()?, before);
+    assert_eq!(agents.audit_recent(100)?, audit);
+    Ok(())
+}
+
+#[test]
+fn last_used_write_failure_does_not_fail_authentication() -> TestResult {
+    let setup = setup(0)?;
+    let agents = setup.agents()?;
+    let issued = agents.create(input("Scout"), &[], &setup.human())?;
+    let connection = setup.second_connection()?;
+    connection.execute_batch(
+        "CREATE TRIGGER refuse_activity BEFORE UPDATE OF last_used ON tokens
+         BEGIN SELECT RAISE(FAIL, 'activity unavailable'); END;",
+    )?;
+    let session = authenticate(&agents, issued.expose())?;
+    assert_eq!(session.agent_id(), issued.agent_id);
+    agents.ensure_live(&session)?;
+    let last_used: Option<String> =
+        connection.query_row("SELECT last_used FROM tokens", [], |row| row.get(0))?;
+    assert_eq!(last_used, None);
     Ok(())
 }
 

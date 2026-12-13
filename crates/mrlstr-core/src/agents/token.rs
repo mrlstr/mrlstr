@@ -140,9 +140,13 @@ pub(super) fn verify(secret: &str, stored: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(stored) else {
         return false;
     };
-    // Only argon2id is ever written; refuse any other algorithm a tampered
-    // row might name.
-    if parsed.algorithm.as_str() != "argon2id" {
+    // Stored parameters are untrusted: refuse weaker hashes and unbounded work.
+    if parsed.algorithm.as_str() != "argon2id"
+        || parsed.params.get_decimal("m") != Some(M_COST)
+        || parsed.params.get_decimal("t") != Some(T_COST)
+        || parsed.params.get_decimal("p") != Some(P_COST)
+        || parsed.salt.is_none_or(|salt| salt.len() != SALT_BYTES)
+    {
         return false;
     }
     argon2().is_ok_and(|argon2| argon2.verify_password(secret.as_bytes(), &parsed).is_ok())
@@ -181,6 +185,10 @@ mod tests {
         assert_eq!(generated.token.len(), TOKEN_LEN);
         let parsed = parse(&generated.token).ok_or(Error::NotPaired)?;
         assert_eq!(parsed.id, generated.id);
+        assert_eq!(
+            generated.secret_hash.split('$').nth(4).map(str::len),
+            Some(22)
+        );
         assert!(
             generated
                 .secret_hash
@@ -196,7 +204,7 @@ mod tests {
         let id = "a".repeat(ID_LEN);
         let secret = "b".repeat(SECRET_LEN);
         assert!(parse(&format!("{PREFIX}{id}_{secret}")).is_some());
-        for bad in [
+        for (case, bad) in [
             format!("mrx_{id}_{secret}"),
             format!("{PREFIX}{}_{secret}", "A".repeat(ID_LEN)),
             format!("{PREFIX}{id}_{}", "1".repeat(SECRET_LEN)),
@@ -207,8 +215,32 @@ mod tests {
             format!("{PREFIX}{id}-{secret}"),
             format!(" {PREFIX}{id}_{secret}"),
             String::new(),
-        ] {
-            assert!(parse(&bad).is_none(), "{bad:?}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(parse(&bad).is_none(), "malformed case {case}");
         }
+    }
+
+    #[test]
+    fn verify_rejects_weak_stored_parameters() -> Result<(), Box<dyn std::error::Error>> {
+        let stored = "$argon2id$v=19$m=8,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(PasswordHash::new(stored).is_ok());
+        assert!(!verify("secret", stored));
+        let weak = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(8, T_COST, P_COST, None)?,
+        );
+        let hash = weak.hash_password_with_salt(b"secret", &[0; SALT_BYTES])?;
+        let stored = format!(
+            "$argon2id$v=19$m=8,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA${}",
+            hash.hash.ok_or("missing hash")?
+        );
+        let parsed = PasswordHash::new(&stored)?;
+        assert!(weak.verify_password(b"secret", &parsed).is_ok());
+        assert!(!verify("secret", &stored));
+        Ok(())
     }
 }

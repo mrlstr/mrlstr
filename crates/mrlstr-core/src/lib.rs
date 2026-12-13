@@ -4,6 +4,7 @@
 //! with tree-diff permission checks. Disposable index projection is available,
 //! and Context Entries provide shared memory with TTL. History operations
 //! (log, revert, undo Batch, restore List) publish through the same Writer.
+//! The non-default `test-seams` feature exposes Agents test clocks and cache inspection.
 
 #![forbid(unsafe_code)]
 
