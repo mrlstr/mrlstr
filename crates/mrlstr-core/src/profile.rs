@@ -159,6 +159,27 @@ pub fn open(path: &Path, _actor: &Actor) -> Result<Profile, Error> {
     })
 }
 
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::Validation("private state needs a parent".into()))?;
+        for directory in [parent, path] {
+            match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)?;
+    Ok(())
+}
+
 fn atomic_write(path: &Path, value: &str, replace: bool) -> Result<(), Error> {
     use std::io::Write as _;
     let parent = path

@@ -214,7 +214,7 @@ impl Index {
     /// Returns filesystem errors if the private state directory cannot be
     /// created, and otherwise as [`Self::open_path`] and [`Self::reconcile`].
     pub fn open(profile: &Profile) -> Result<Self, Error> {
-        std::fs::create_dir_all(&profile.paths().state)?;
+        crate::profile::create_private_dir(&profile.paths().state)?;
         let mut index = Self::open_path(&profile.paths().state.join("index.sqlite"))?;
         index.reconcile(profile)?;
         Ok(index)
