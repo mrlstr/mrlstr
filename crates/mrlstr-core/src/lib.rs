@@ -26,6 +26,7 @@ pub mod manifest;
 pub mod oid;
 pub mod permission;
 pub mod profile;
+pub mod query;
 pub mod repository;
 pub mod slug;
 pub mod space;
@@ -60,6 +61,10 @@ pub use manifest::{
 pub use oid::Oid;
 pub use permission::{ChangeKind, Grant, PathChange, PathRule, RuleLevel};
 pub use profile::Profile;
+pub use query::{
+    Cursor, Filter, Group, GroupBy, GroupsOmitted, Leaf, Op as FilterOp, QueryPage, QueryRequest,
+    QueryRow, SortDir, SortKey,
+};
 pub use space::{Space, SpaceInput, SpaceSummary, SpaceWriteLock};
 pub use subject::{SubjectContext, render_subject};
 

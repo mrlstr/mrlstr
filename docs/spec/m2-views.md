@@ -162,7 +162,9 @@ and the Page shape are in the same file.
   secret, `parent`. The compiler always appends `sort ASC, id ASC`, so order is
   total; with no `sort` that is the whole order (the List's manual order).
 - Text sorts by ASCII case-folded bytes (SQLite `NOCASE`); the Rust comparator
-  reproduces it exactly. Absent values sort last in both directions.
+  reproduces it exactly, including SQLite's embedded-NUL behavior (comparison
+  stops at NUL, then equal prefixes compare original byte lengths).
+  Absent values sort last in both directions.
   Select Fields with declared `options.choices` sort in declared order, then
   undeclared values `NOCASE`, then absent.
 - `limit` defaults to 100, maximum 500 (the agent-API batch cap); 0 or more
@@ -171,10 +173,17 @@ and the Page shape are in the same file.
   anchor on an Item the Grant cannot read and a plain encoding would hand
   that Item's sort values and ULID to the Agent. Plaintext: canonical JSON
   array of the last examined row's keys (group key, sort values, `sort`,
-  `id`, each `null` or its JSON value); every text key is stored as its first
-  256 bytes (cut at a UTF-8 boundary) and the keyset comparison applies the
-  same `substr` to the column, which stays exact because `sort, id` end the
-  sequence. The plaintext is then sealed with ChaCha20-Poly1305 (XChaCha
+  `id`, each `null` or its JSON value); text components hold at most their first
+  256 bytes, cut at a UTF-8 boundary, and at most 384 encoded JSON bytes so
+  control-character escaping cannot exceed the token bound. SQL retains full
+  text order. A possibly truncated component is recovered by the sealed Item
+  identity in the trusted snapshot and its stored prefix is checked. Applying
+  only substr in the keyset comparison cannot preserve full order when suffix
+  order disagrees with manual order, even with `sort, id` tie-breakers.
+  Short components continue without needing the anchor row. A deleted or
+  prefix-modified possibly truncated anchor requires a restart; edits solely
+  after the stored prefix cannot be distinguished from its original suffix.
+  The plaintext is then sealed with ChaCha20-Poly1305 (XChaCha
   variant, random 24-byte nonce) under a per-process 32-byte secret created
   at `Index::open` and held by the `ReaderFactory`; the associated data is the SHA-256 of the canonical JSON
   of (Space ULID, List ULID, filter, sort, group_by; `limit` excluded). The

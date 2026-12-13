@@ -253,8 +253,8 @@ M1 pattern (release only, 3x multiplier in CI, no time assertions on Windows).
   `request_id` and an `approved` request.
 - **Windows protection is inherited.** No explicit DACL is set; a test catches
   a permissive state root but cannot prevent a later ACL change.
-- **Index reads are trusted.** Any future Agent-facing use of the index must
-  add a Grant filter in core first (M2).
+- **Index reads are trusted.** Agent-facing reads use `query::items`, which binds
+  the Grant and filters every Item path with bounded refill in one snapshot.
 
 ## Cursor entropy dependency provenance
 
@@ -264,7 +264,35 @@ Cargo.lock checksums. SysRng fills the 32-byte process-local Cursor secret from
 OS entropy through getrandom 0.4. Entropy failure aborts open with an I/O error;
 Debug redacts the secret and it is never persisted. Review rand and getrandom
 bumps for OS entropy behavior and supported platforms; deny.toml and Dependabot
-carry the same review note. Cursor sealing itself belongs to #41.
+carry the same review note. Cursor sealing uses a fresh 24-byte OS nonce for
+each token; entropy failure returns an I/O error and never emits a token.
+
+sha2 0.11 (RustCrypto, https://github.com/RustCrypto/hashes, MIT OR Apache-2.0)
+comes from crates.io with Cargo.lock checksums. SHA-256 hashes a canonical
+request into Cursor associated data, never Item secrets. Hashing is infallible;
+serialization failures propagate rather than authenticating another request.
+Review bumps for digest API, backend selection, and supported platforms.
+
+chacha20poly1305 0.11 (RustCrypto, https://github.com/RustCrypto/AEADs,
+MIT OR Apache-2.0) comes from crates.io with Cargo.lock checksums.
+XChaCha20-Poly1305 seals Cursor values under the ReaderFactory's process-local
+secret, including anchors the Grant cannot Read. Authentication or decoding
+failure is the same Validation response. No sealing secret is persisted.
+Review bumps for nonce handling, associated data, constant-time behavior,
+upstream audits, and platform support.
+
+base64 0.22 (https://github.com/marshallpierce/rust-base64,
+MIT OR Apache-2.0) comes from crates.io with Cargo.lock checksums.
+Unpadded URL-safe encoding wraps nonce and ciphertext. Decoding is bounded to
+4 KiB before allocation; invalid encoding is the generic Cursor Validation.
+Review bumps for alphabet, padding, allocation bounds, and decoder strictness.
+
+proptest 1 (https://github.com/proptest-rs/proptest, MIT OR Apache-2.0)
+comes from crates.io with Cargo.lock checksums and is a dev-dependency only.
+It generates bounded query schemas, Items, Filters, Sorts, Groups, and Page
+sizes to compare SQL with the Rust oracle. Failed cases fail the suite and
+are shrunk for a plain regression test. Review bumps for generator bounds,
+shrinking, reproducibility, and test runtime; it never runs in production.
 
 ## Reporting
 
