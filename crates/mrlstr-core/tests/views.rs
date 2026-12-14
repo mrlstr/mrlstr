@@ -253,12 +253,15 @@ fn invalid_views_are_reported_and_round_tripped() -> TestResult {
         .join(&current.slug)
         .join("_list.toml");
     let mut text = std::fs::read_to_string(&path)?;
-    text.push_str("\n[[views]]\nname = \"Broken\"\nlayout = \"table\"\nfilter = { field = \"missing\", op = \"eq\", value = 1 }\nextra = \"kept\"\n");
+    text.push_str("\n[[views]]\nname = \"Broken\"\nlayout = \"table\"\nfilter = { field = \"missing\", op = \"eq\", value = 1 }\nextra = \"kept\"\n[[views]]\nname = \"all\"\n");
     std::fs::write(&path, text)?;
     commit_all(&f.space, "hand edit")?;
 
     let views = view::all(&f.space, id, &f.actor, &f.grant)?;
-    assert_eq!(views.len(), 2);
+    assert_eq!(views.len(), 3);
+    assert!(
+        matches!(&views[2], ViewEntry::Invalid { reason, .. } if reason == "duplicate view name")
+    );
     let ViewEntry::Invalid { name, raw, reason } = &views[1] else {
         panic!("expected invalid: {views:?}");
     };
@@ -278,7 +281,7 @@ fn invalid_views_are_reported_and_round_tripped() -> TestResult {
         &f.grant,
     )?;
     let manifest = ListManifest::parse(&std::fs::read_to_string(&path)?)?;
-    assert_eq!(manifest.views.len(), 3);
+    assert_eq!(manifest.views.len(), 4);
     assert_eq!(
         manifest.views[1].get("extra").and_then(toml::Value::as_str),
         Some("kept")
@@ -296,11 +299,12 @@ fn invalid_views_are_reported_and_round_tripped() -> TestResult {
         Err(Error::Validation(_))
     ));
     view::delete(&f.space, id, "Broken", &f.actor, &f.grant)?;
-    assert_eq!(view::all(&f.space, id, &f.actor, &f.grant)?.len(), 2);
+    assert_eq!(view::all(&f.space, id, &f.actor, &f.grant)?.len(), 3);
     Ok(())
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn schema_changes_guard_views_and_choices() -> TestResult {
     let f = fixture()?;
     let id = bugs(&f)?;
@@ -333,7 +337,7 @@ fn schema_changes_guard_views_and_choices() -> TestResult {
         Err(Error::Validation(message)) => assert!(message.contains("Hot"), "{message}"),
         other => panic!("{other:?}"),
     }
-    // Retyping it too.
+    // Retyping it too, even to a type the filter would still compile against.
     let retyped = list::update_schema(
         &f.space,
         id,
@@ -342,6 +346,34 @@ fn schema_changes_guard_views_and_choices() -> TestResult {
         &f.grant,
     );
     assert!(matches!(retyped, Err(Error::Validation(_))));
+    view::create(
+        &f.space,
+        id,
+        ViewInput {
+            name: "ByPoints".into(),
+            sort: vec![SortKey {
+                field: "points".into(),
+                dir: SortDir::Asc,
+            }],
+            ..ViewInput::default()
+        },
+        &f.actor,
+        &f.grant,
+    )?;
+    let mut rating = number("points");
+    rating.field_type = FieldType::Rating;
+    let retyped = list::update_schema(
+        &f.space,
+        id,
+        schema(vec![select("severity", &["low", "high"]), rating]),
+        &f.actor,
+        &f.grant,
+    );
+    match retyped {
+        Err(Error::Validation(message)) => assert!(message.contains("ByPoints"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    view::delete(&f.space, id, "ByPoints", &f.actor, &f.grant)?;
 
     item::add(
         &f.space,
@@ -365,6 +397,18 @@ fn schema_changes_guard_views_and_choices() -> TestResult {
         &f.grant,
     );
     match narrowed {
+        Err(Error::Validation(message)) => assert!(message.contains("Items"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // Narrowing while also dropping an unrelated Field is still refused.
+    let combined = list::update_schema(
+        &f.space,
+        id,
+        schema(vec![select("severity", &["high"])]),
+        &f.actor,
+        &f.grant,
+    );
+    match combined {
         Err(Error::Validation(message)) => assert!(message.contains("Items"), "{message}"),
         other => panic!("{other:?}"),
     }

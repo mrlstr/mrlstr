@@ -182,7 +182,7 @@ pub fn add_items(
     let mut inputs = Vec::new();
     for entry in batch(args, "items")? {
         let object = entry_object(entry)?;
-        let fields = object.get("fields").and_then(Value::as_object);
+        let fields = fields_object(object)?;
         if let Some(fields) = fields {
             refuse_secret_writes(list, fields)?;
         }
@@ -236,7 +236,7 @@ pub fn update_items(
             Some(Value::Bool(done)) => Some(Some(*done)),
             Some(_) => return Err(ToolError::validation("done must be a boolean or null")),
         };
-        if let Some(fields) = object.get("fields").and_then(Value::as_object) {
+        if let Some(fields) = fields_object(object)? {
             refuse_secret_writes(list, fields)?;
             for (key, value) in fields {
                 let field = declared(list, key)?;
@@ -405,7 +405,11 @@ fn entry_json(entry: &ContextEntry, full: bool) -> Value {
 struct DigestArgs {
     since: Option<jiff::Timestamp>,
     budget: usize,
+    /// Page `before` this Commit (`None` for the newest page), skipping the
+    /// first `skip` changes of the page's first Commit: both halves of a
+    /// `cursor`.
     before: Option<mrlstr_core::Oid>,
+    skip: usize,
 }
 
 fn digest_args(args: &JsonObject) -> Result<DigestArgs, ToolError> {
@@ -425,17 +429,24 @@ fn digest_args(args: &JsonObject) -> Result<DigestArgs, ToolError> {
             .map(|tokens| tokens.saturating_mul(BYTES_PER_TOKEN))
             .ok_or_else(|| ToolError::validation("max_tokens must be a positive integer"))?,
     };
-    let before = match optional_str(args, "cursor")? {
-        Some(cursor) => Some(
-            mrlstr_core::Oid::parse(cursor)
-                .map_err(|_| ToolError::validation("cursor is not a digest cursor"))?,
-        ),
-        None => None,
+    let (before, skip) = match optional_str(args, "cursor")? {
+        Some(cursor) => {
+            let bad = || ToolError::validation("cursor is not a digest cursor");
+            let (oid, skip) = cursor.split_once(':').ok_or_else(bad)?;
+            let before = if oid.is_empty() {
+                None
+            } else {
+                Some(mrlstr_core::Oid::parse(oid).map_err(|_| bad())?)
+            };
+            (before, skip.parse::<usize>().map_err(|_| bad())?)
+        }
+        None => (None, 0),
     };
     Ok(DigestArgs {
         since,
         budget,
         before,
+        skip,
     })
 }
 
@@ -463,78 +474,116 @@ fn digest_changes(
         session.actor(),
         reach.grant,
     )
-    .map_err(|error| read_error(&error, reach))?;
+    .map_err(|error| match error {
+        // A well-formed cursor naming no Commit is still a bad cursor.
+        Error::NotFound if args.before.is_some() => {
+            ToolError::validation("cursor is not a digest cursor")
+        }
+        other => read_error(&other, reach),
+    })?;
     let mut changes = Changes {
         entries: Vec::new(),
         truncated: false,
         cursor: None,
     };
     let mut used = 0usize;
-    let mut reached_since = false;
-    'entries: for entry in &page.entries {
-        if let Some(since) = args.since
-            && entry
+    let mut skip = args.skip;
+    // The `before` that makes a page start at the current Commit: the
+    // previous entry, or this page's own `before` for its first entry.
+    let mut before_current = args.before.clone();
+    for entry in &page.entries {
+        // Author times need not decrease along first parents, so an entry
+        // older than `since` is skipped, not treated as the end.
+        let too_old = args.since.is_some_and(|since| {
+            entry
                 .when
                 .parse::<jiff::Timestamp>()
                 .is_ok_and(|when| when < since)
-        {
-            reached_since = true;
-            break;
-        }
+        });
+        let mut emitted = 0usize;
         for path in &entry.paths {
+            if too_old {
+                break;
+            }
             let Some((list, item)) = item_ref(lists, &path.path) else {
                 continue;
             };
-            let op = match path.kind {
-                ChangeKind::Added => "add",
-                ChangeKind::Deleted => "delete",
-                ChangeKind::Modified | ChangeKind::Renamed { .. } => "update",
-            };
-            let title = (path.kind != ChangeKind::Deleted)
-                .then(|| {
-                    item::get(
-                        &reach.space,
-                        list.manifest.id,
-                        item,
-                        session.actor(),
-                        reach.grant,
-                    )
-                    .ok()
-                })
-                .flatten()
-                .map(|item| item.title);
-            let mut change = Map::new();
-            change.insert("list".into(), list.manifest.id.to_string().into());
-            change.insert("item".into(), item.to_string().into());
-            if let Some(title) = title {
-                change.insert("title".into(), title.into());
+            if skip > 0 {
+                skip -= 1;
+                emitted += 1;
+                continue;
             }
-            change.insert("op".into(), op.into());
-            change.insert("when".into(), entry.when.clone().into());
-            change.insert(
-                "actor".into(),
-                entry.actor.map_or(Value::Null, |actor| {
-                    json!({ "kind": actor.kind().to_string(), "id": actor.ulid().to_string() })
-                }),
-            );
-            let change = Value::Object(change);
-            used += change.to_string().len();
-            if used > args.budget && !changes.entries.is_empty() {
+            let change = change_json(session, reach, list, item, path, entry);
+            let size = change.to_string().len();
+            if used + size > args.budget {
+                if changes.entries.is_empty() {
+                    return Err(ToolError::validation(
+                        "max_tokens is too small for one change",
+                    ));
+                }
                 changes.truncated = true;
-                changes.cursor = Some(entry.oid.as_str().to_owned());
-                break 'entries;
+                changes.cursor = Some(cursor_text(before_current.as_ref(), emitted));
+                return Ok(changes);
             }
+            used += size;
+            emitted += 1;
             changes.entries.push(change);
         }
+        skip = 0;
+        before_current = Some(entry.oid.clone());
     }
-    if !changes.truncated
-        && !reached_since
-        && let Some(next) = page.next_before
-    {
+    if let Some(next) = page.next_before {
         changes.truncated = true;
-        changes.cursor = Some(next.as_str().to_owned());
+        changes.cursor = Some(cursor_text(Some(&next), 0));
     }
     Ok(changes)
+}
+
+fn cursor_text(before: Option<&mrlstr_core::Oid>, skip: usize) -> String {
+    format!("{}:{skip}", before.map_or("", mrlstr_core::Oid::as_str))
+}
+fn change_json(
+    session: &AgentSession,
+    reach: &Reach<'_>,
+    list: &List,
+    item: Ulid,
+    path: &mrlstr_core::PathChange,
+    entry: &mrlstr_core::HistoryEntry,
+) -> Value {
+    let op = match path.kind {
+        ChangeKind::Added => "add",
+        ChangeKind::Deleted => "delete",
+        ChangeKind::Modified | ChangeKind::Renamed { .. } => "update",
+    };
+    let title = (path.kind != ChangeKind::Deleted)
+        .then(|| {
+            item::get(
+                &reach.space,
+                list.manifest.id,
+                item,
+                session.actor(),
+                reach.grant,
+            )
+            .ok()
+        })
+        .flatten()
+        .map(|item| item.title);
+    let mut change = Map::new();
+    change.insert("list".into(), list.manifest.id.to_string().into());
+    change.insert("item".into(), item.to_string().into());
+    if let Some(title) = title {
+        change.insert("title".into(), title.into());
+    }
+    change.insert("op".into(), op.into());
+    change.insert("when".into(), entry.when.clone().into());
+    change.insert(
+        "actor".into(),
+        entry.actor.map_or(
+            Value::Null,
+            |actor| json!({ "kind": actor.kind().to_string(), "id": actor.ulid().to_string() }),
+        ),
+    );
+    Value::Object(change)
 }
 
 /// `get_digest`: readable Lists with counts, recent changes under the
@@ -615,6 +664,16 @@ fn object_of(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(object) => object,
         _ => Map::new(),
+    }
+}
+
+/// `fields` must be an object when present; anything else is refused
+/// before any Item is built, so a malformed entry writes nothing.
+fn fields_object(object: &JsonObject) -> Result<Option<&JsonObject>, ToolError> {
+    match object.get("fields") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(fields)) => Ok(Some(fields)),
+        Some(_) => Err(ToolError::validation("fields must be an object")),
     }
 }
 

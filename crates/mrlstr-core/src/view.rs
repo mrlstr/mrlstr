@@ -7,8 +7,6 @@
 //! [`ViewEntry::Invalid`] with its reason and round-tripped verbatim on the
 //! next manifest write, instead of making the List unreadable.
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 use toml::Table;
 use ulid::Ulid;
@@ -86,12 +84,25 @@ impl ViewEntry {
     }
 }
 
-/// Type every entry of `manifest.views`.
+/// Type every entry of `manifest.views`. A later entry repeating an
+/// earlier name (ASCII-case-insensitively) is invalid, not fatal, so a hand
+/// edit never makes the List unreadable.
 pub fn entries(manifest: &ListManifest) -> Vec<ViewEntry> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     manifest
         .views
         .iter()
-        .map(|raw| entry(manifest, raw))
+        .map(|raw| {
+            let entry = entry(manifest, raw);
+            match entry.name() {
+                Some(name) if !seen.insert(name.to_ascii_lowercase()) => ViewEntry::Invalid {
+                    name: Some(name.to_owned()),
+                    raw: raw.clone(),
+                    reason: "duplicate view name".into(),
+                },
+                _ => entry,
+            }
+        })
         .collect()
 }
 
@@ -298,29 +309,52 @@ fn publish<T>(
 }
 
 /// The valid Views that reference a Field `next` no longer declares with
-/// the same type, for `update_schema`.
+/// the same type, or that no longer validate, for `update_schema`.
 pub(crate) fn broken_by(old: &ListManifest, next: &ListManifest) -> Vec<String> {
     let mut names = Vec::new();
     for entry in entries(old) {
         let ViewEntry::Valid(view) = entry else {
             continue;
         };
-        if validate(next, &view).is_err() {
+        let retyped = references(&view).into_iter().any(|key| {
+            old.fields.iter().any(|field| field.key == key)
+                && next
+                    .fields
+                    .iter()
+                    .find(|field| field.key == key)
+                    .is_none_or(|field| {
+                        old.fields
+                            .iter()
+                            .any(|was| was.key == key && was.field_type != field.field_type)
+                    })
+        });
+        if retyped || validate(next, &view).is_err() {
             names.push(view.name);
         }
     }
     names
 }
 
-/// Duplicate View names across entries, for manifest validation on write.
-pub(crate) fn duplicate_names(manifest: &ListManifest) -> Option<String> {
-    let mut seen = HashSet::new();
-    for raw in &manifest.views {
-        if let Some(name) = raw.get("name").and_then(toml::Value::as_str)
-            && !seen.insert(name.to_ascii_lowercase())
-        {
-            return Some(name.to_owned());
+/// Every Field name a View's filter, sort, and group name.
+fn references(view: &View) -> Vec<&str> {
+    fn walk<'a>(filter: &'a Filter, out: &mut Vec<&'a str>) {
+        match filter {
+            Filter::Leaf(leaf) => out.push(&leaf.field),
+            Filter::And { and: children } | Filter::Or { or: children } => {
+                for child in children {
+                    walk(child, out);
+                }
+            }
+            Filter::Not { not } => walk(not, out),
         }
     }
-    None
+    let mut out = Vec::new();
+    if let Some(filter) = &view.filter {
+        walk(filter, &mut out);
+    }
+    out.extend(view.sort.iter().map(|key| key.field.as_str()));
+    if let Some(group) = &view.group_by {
+        out.push(&group.field);
+    }
+    out
 }

@@ -357,6 +357,28 @@ impl ListManifest {
                 )));
             }
         }
+        if let Some(commit) = &self.commit {
+            validate_commit_template(&commit.template)?;
+        }
+        validate_finite(&Value::try_from(self)?)
+    }
+
+    /// Serialize a validated List manifest to canonical TOML.
+    ///
+    /// # Errors
+    /// Returns format, validation, or TOML representation errors.
+    pub fn to_toml(&self) -> Result<String, Error> {
+        Manifest::to_toml(self)
+    }
+
+    /// The checks a schema write adds on top of [`Self::validate`]: every
+    /// `options.choices` is well formed and declared only on select or
+    /// multiselect Fields. Reads skip these so a hand edit stays readable.
+    ///
+    /// # Errors
+    /// [`Error::Validation`] naming the Field.
+    pub fn validate_for_write(&self) -> Result<(), Error> {
+        self.validate()?;
         for field in &self.fields {
             let has_choices = field
                 .options
@@ -372,21 +394,7 @@ impl ListManifest {
             }
             crate::query::choices(field)?;
         }
-        if let Some(commit) = &self.commit {
-            validate_commit_template(&commit.template)?;
-        }
-        if let Some(name) = crate::view::duplicate_names(self) {
-            return Err(Error::Validation(format!("duplicate view name {name:?}")));
-        }
-        validate_finite(&Value::try_from(self)?)
-    }
-
-    /// Serialize a validated List manifest to canonical TOML.
-    ///
-    /// # Errors
-    /// Returns format, validation, or TOML representation errors.
-    pub fn to_toml(&self) -> Result<String, Error> {
-        Manifest::to_toml(self)
+        Ok(())
     }
 }
 

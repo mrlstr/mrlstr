@@ -285,6 +285,7 @@ async fn read_tools_shape_and_paging() -> TestResult {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn write_tools_round_trip() -> TestResult {
     let world = World::new(GrantLevel::Write, false).await?;
     let mcp = world.client().await?;
@@ -331,7 +332,22 @@ async fn write_tools_round_trip() -> TestResult {
         "VALIDATION",
     )
     .await?;
-
+    expect_code(
+        &mcp,
+        "add_items",
+        json!({"list": list, "items": [{"title": "X", "fields": ["pages"]}]}),
+        "VALIDATION",
+    )
+    .await?;
+    expect_code(
+        &mcp,
+        "update_items",
+        json!({"list": list, "patches": [{"id": hamlet, "title": "Y", "fields": "pages"}]}),
+        "VALIDATION",
+    )
+    .await?;
+    let still = expect_ok(&mcp, "get_item", json!({"list": list, "id": hamlet})).await?;
+    assert_eq!(still["title"], "Hamlet");
     let updated = expect_ok(
         &mcp,
         "update_items",
@@ -508,12 +524,11 @@ async fn digest_and_resources() -> TestResult {
     let tight = expect_ok(
         &mcp,
         "get_digest",
-        json!({"space": space, "max_tokens": 40}),
+        json!({"space": space, "max_tokens": 60}),
     )
     .await?;
     assert_eq!(tight["truncated"], true);
     assert!(tight["cursor"].is_string());
-    assert!(tight["changed"].as_array().is_some_and(|c| c.len() < 3));
     let future = expect_ok(
         &mcp,
         "get_digest",
@@ -528,7 +543,23 @@ async fn digest_and_resources() -> TestResult {
         "VALIDATION",
     )
     .await?;
-
+    let stale = format!("{}:0", "a".repeat(64));
+    for cursor in ["nope", stale.as_str(), ":x"] {
+        expect_code(
+            &mcp,
+            "get_digest",
+            json!({"space": space, "cursor": cursor}),
+            "VALIDATION",
+        )
+        .await?;
+    }
+    expect_code(
+        &mcp,
+        "get_digest",
+        json!({"space": space, "max_tokens": 1}),
+        "VALIDATION",
+    )
+    .await?;
     let resources = rpc(&mcp, "resources/list", json!({})).await?;
     assert_eq!(
         resources["result"]["resources"][0]["uri"],

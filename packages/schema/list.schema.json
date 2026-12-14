@@ -15,7 +15,7 @@
           "properties": {
             "field": { "$ref": "#/$defs/fieldName" },
             "op": {
-              "enum": ["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "starts_with", "is_set", "is_empty"]
+              "enum": ["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "starts_with", "has", "has_any", "has_all", "is_set", "is_empty"]
             },
             "value": {}
           },
