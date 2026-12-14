@@ -2,6 +2,15 @@
 
 Design questions settled in conversation. Each entry says what was decided and why; ADRs under docs/adr/ hold the hard-to-reverse ones.
 
+## 2026-12-14: #55, #56 desktop IPC and the Agents page
+
+- The twelve commands are plain methods on `AppState` (`apps/desktop/src-tauri/src/agents_page.rs`); `lib.rs` wraps each as a `#[tauri::command]` that runs it on `spawn_blocking`. Tests drive `AppState` directly against a real Profile and server without Tauri, so the command surface, observer mode, and secret handling are covered by `cargo nextest` on every platform.
+- `src/commands.rs` is the single list of command names; `build.rs` includes it to declare the app manifest, and the `ipc` test checks `capabilities/default.json` lists exactly `allow-<command>` for each, so the three cannot drift apart.
+- A window that cannot take `mcp.lock` launches as an observer. The lock is taken first (`mrlstr_mcp::try_lock`, handed to `serve_http_locked`), so the decision is made before `grants.db` is touched; the observer opens the store through `agents::open_read_only` (SQLite read-only flags, no create, no migration, no `profile_id` write) and the seven mutating commands return `DISABLED` before reaching core. A missing store is `NOT_FOUND`, since only a serving window creates it.
+- The page offers two levels, Read and Write. An existing Propose Grant is shown as "Propose (current)" in Change access and round-trips unchanged, so editing one Space never silently lifts another to Write; the IPC therefore accepts `propose` as a level even though the page cannot choose it fresh.
+- Secrets reach the webview as plain strings in the command reply and are placed in one DOM node (the Pairing Code card, the token snippet card). Done removes the card and clears the live region synchronously, before any refresh. Pairing cards are reconciled by request id and state on each poll, so a revealed code or half-chosen Grants survive another request arriving or leaving.
+- `src/mock.ts` is a dev-only stand-in for `window.__TAURI_INTERNALS__` (`?mock`, `&observer`, `&flood`) so the page can be reviewed in a plain browser; `main.ts` imports it only under `import.meta.env.DEV`, and the production bundle was checked not to contain it.
+- Launch Profile selection follows the spec: `--profile <name>` under `~/MrLister`, else the first directory there holding `mrlstr.toml`. A failed launch still opens the window; every command then returns the launch error so the page can explain it.
 ## 2026-12-14: #52, #53, #54 tool bodies, #42 Views and choices
 
 - `query_items` in M3 pages `item::all` ordered by sort key then ULID, as the m3-mcp contract says; the index-backed `query::items` stays the desktop path until filters reach MCP. Its cursor is base64 of `list\nsort\nid` and names the List, so a cursor replayed against another List is `VALIDATION` instead of a silent wrong page. Any `filter` or `sort` argument is `VALIDATION` with the hint "filters arrive in M2".

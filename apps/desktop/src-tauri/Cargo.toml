@@ -16,7 +16,17 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+mrlstr-core.workspace = true
+mrlstr-mcp.workspace = true
 tauri.workspace = true
+serde.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+mrlstr-core = { workspace = true, features = ["test-seams"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
