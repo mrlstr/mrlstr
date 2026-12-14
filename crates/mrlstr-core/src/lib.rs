@@ -31,6 +31,7 @@ pub mod repository;
 pub mod slug;
 pub mod space;
 pub mod subject;
+pub mod view;
 
 pub use actor::{Actor, ActorId, ActorKind, Clock};
 pub use agents::{
@@ -68,6 +69,7 @@ pub use query::{
 };
 pub use space::{Space, SpaceInput, SpaceSummary, SpaceWriteLock};
 pub use subject::{SubjectContext, render_subject};
+pub use view::{View, ViewEntry, ViewInput};
 
 pub mod watcher;
 pub use watcher::{Watcher, WatcherConfig, WatcherEvent};

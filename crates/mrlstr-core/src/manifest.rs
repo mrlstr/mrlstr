@@ -370,6 +370,32 @@ impl ListManifest {
     pub fn to_toml(&self) -> Result<String, Error> {
         Manifest::to_toml(self)
     }
+
+    /// The checks a schema write adds on top of [`Self::validate`]: every
+    /// `options.choices` is well formed and declared only on select or
+    /// multiselect Fields. Reads skip these so a hand edit stays readable.
+    ///
+    /// # Errors
+    /// [`Error::Validation`] naming the Field.
+    pub fn validate_for_write(&self) -> Result<(), Error> {
+        self.validate()?;
+        for field in &self.fields {
+            let has_choices = field
+                .options
+                .as_ref()
+                .is_some_and(|options| options.contains_key("choices"));
+            if has_choices
+                && !matches!(field.field_type, FieldType::Select | FieldType::Multiselect)
+            {
+                return Err(Error::Validation(format!(
+                    "Field {:?} has choices but is not select or multiselect",
+                    field.key
+                )));
+            }
+            crate::query::choices(field)?;
+        }
+        Ok(())
+    }
 }
 
 /// Validate a non-reserved Field key.

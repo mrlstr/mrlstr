@@ -9,6 +9,8 @@ mod text;
 pub(crate) use text::register as register_functions;
 
 pub use ast::{Cursor, Filter, GroupBy, Leaf, Op, QueryRequest, SortDir, SortKey};
+pub(crate) use compile::choices;
+pub use compile::validate_view;
 pub use oracle::{compare, matches};
 pub use page::items;
 

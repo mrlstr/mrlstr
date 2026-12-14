@@ -4,7 +4,9 @@
 pub mod dispatch;
 pub mod error;
 pub mod http;
+pub mod onboarding;
 pub mod registry;
+pub mod tools;
 
 pub use dispatch::Context;
 pub use error::ToolError;
@@ -19,9 +21,11 @@ use mrlstr_core::AgentSession;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-        ReadResourceResponse, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams,
+        GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult,
+        ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+        PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+        ResourceContents, Role, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
 };
@@ -67,6 +71,7 @@ impl ServerHandler for Server {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
                 .build(),
         )
         .with_server_info(Implementation::new("mrlstr-mcp", env!("CARGO_PKG_VERSION")))
@@ -132,15 +137,83 @@ impl ServerHandler for Server {
         }
     }
 
+    fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListResourceTemplatesResult, ErrorData>> + Send + '_ {
+        ready(Ok(ListResourceTemplatesResult::with_all_items(
+            registry::resource_templates(),
+        )))
+    }
+
     fn read_resource(
         &self,
-        _request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ReadResourceResponse, ErrorData>> + Send + '_ {
-        ready(Err(ErrorData::resource_not_found(
-            "resources arrive with the read tools",
-            None,
-        )))
+        let session = Self::session(&context);
+        let dispatcher = self.context.clone();
+        async move {
+            let Some(dispatcher) = dispatcher else {
+                return Err(ErrorData::internal_error(
+                    "this server has no Profile to dispatch into",
+                    None,
+                ));
+            };
+            let uri = request.uri.clone();
+            let lock = dispatcher.lock.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let result = dispatcher.read_resource(session.as_deref(), &uri);
+                drop(lock);
+                result
+            })
+            .await
+            .map_err(|_| ErrorData::internal_error(error::INTERNAL_MESSAGE, None))?;
+            match result {
+                Ok(value) => {
+                    Ok(
+                        ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                            uri: request.uri,
+                            mime_type: Some("application/json".into()),
+                            text: value.to_string(),
+                            meta: None,
+                        }])
+                        .into(),
+                    )
+                }
+                // A denied or unknown URI reads the same from outside.
+                Err(error) if error.code == "NOT_FOUND" || error.code == "FORBIDDEN_SPACE" => {
+                    Err(ErrorData::resource_not_found("no such resource", None))
+                }
+                Err(error) => Err(ErrorData::invalid_params(error.message, None)),
+            }
+        }
+    }
+
+    fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListPromptsResult, ErrorData>> + Send + '_ {
+        ready(Ok(ListPromptsResult::with_all_items(registry::prompts())))
+    }
+
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<GetPromptResponse, ErrorData>> + Send + '_ {
+        ready(if request.name == registry::ONBOARDING_PROMPT {
+            Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+                Role::User,
+                onboarding::PROMPT,
+            )])
+            .with_description("How to work with Mr. Lister")
+            .into())
+        } else {
+            Err(ErrorData::invalid_params("unknown prompt", None))
+        })
     }
 }
 

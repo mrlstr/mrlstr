@@ -2428,6 +2428,8 @@ name = "mrlstr-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
+ "jiff 1.1.1",
  "mrlstr-core",
  "reqwest",
  "rmcp",
@@ -2435,6 +2437,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tower-http 0.7.1",
  "ulid",
  "zeroize",

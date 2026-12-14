@@ -418,6 +418,47 @@ fn parse_field(value: Value, field: &Field) -> Result<FieldValue, Error> {
     })
 }
 
+impl FieldValue {
+    /// Parse a JSON value under a Field declaration, as an Item file's
+    /// front matter would be.
+    ///
+    /// # Errors
+    /// [`Error::Validation`] when the value does not match the declared type.
+    pub fn from_json(value: Value, field: &Field) -> Result<Self, Error> {
+        parse_field(value, field)
+    }
+}
+
+impl ItemDocument {
+    /// Reject select and multiselect values outside a Field's declared
+    /// `options.choices`. Writes call this; reads tolerate such Items so a
+    /// hand edit of the choice list cannot make a Space unreadable.
+    ///
+    /// # Errors
+    /// [`Error::Validation`] naming the Field key and the value.
+    pub fn check_choices(&self, manifest: &ListManifest) -> Result<(), Error> {
+        for field in &manifest.fields {
+            let Some(choices) = crate::query::choices(field)? else {
+                continue;
+            };
+            let values: Vec<&str> = match self.fields.get(&field.key) {
+                Some(FieldValue::Select(value)) => vec![value.as_str()],
+                Some(FieldValue::Multiselect(values)) => {
+                    values.iter().map(String::as_str).collect()
+                }
+                _ => continue,
+            };
+            if let Some(value) = values.iter().find(|value| !choices.contains(value)) {
+                return Err(Error::Validation(format!(
+                    "Field {:?} value {value:?} is not one of its choices",
+                    field.key
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn field_json(value: &FieldValue) -> Value {
     match value {
         FieldValue::Text(value)

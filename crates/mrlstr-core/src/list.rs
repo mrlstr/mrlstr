@@ -151,12 +151,13 @@ pub fn create(
             kind: input.kind,
             completable: input.completable,
             fields: input.fields,
-            views: vec![],
+            views: vec![crate::view::seed(input.kind)],
             commit: input
                 .commit_template
                 .map(|template| CommitTemplate { template }),
         },
     };
+    list.manifest.validate_for_write()?;
     let changes = vec![crud::write(list.manifest_path(), list.manifest.to_toml()?)];
     crud::commit(
         space,
@@ -202,7 +203,19 @@ pub fn update_schema(
     next.manifest.commit = schema
         .commit_template
         .map(|template| CommitTemplate { template });
-    next.manifest.validate()?;
+    next.manifest.validate_for_write()?;
+    let broken = crate::view::broken_by(&old.manifest, &next.manifest);
+    if !broken.is_empty() {
+        return Err(Error::Validation(format!(
+            "schema change breaks Views: {}",
+            broken.join(", ")
+        )));
+    }
+    let narrowed = next
+        .manifest
+        .fields
+        .iter()
+        .any(|field| narrows_choices(&old.manifest, field));
     let flipped: Vec<&str> = next
         .manifest
         .fields
@@ -225,7 +238,7 @@ pub fn update_schema(
                     next.field_type != field.field_type || next.secret != field.secret
                 })
         });
-    let items = if affects_items {
+    let items = if affects_items || narrowed {
         documents(space, &old)?
     } else {
         vec![]
@@ -241,12 +254,22 @@ pub fn update_schema(
         ));
     }
     let mut changes = vec![crud::write(next.manifest_path(), next.manifest.to_toml()?)];
+    let mut rewritten = vec![];
     if affects_items {
         for mut item in items {
             item.fields
                 .retain(|key, _| next.manifest.fields.iter().any(|field| &field.key == key));
             let bytes = item.to_markdown(&old.manifest)?;
-            let item = ItemDocument::parse(&bytes, &next.manifest)?;
+            rewritten.push(ItemDocument::parse(&bytes, &next.manifest)?);
+        }
+    } else {
+        rewritten = items;
+    }
+    if narrowed {
+        within_choices(&rewritten, &old.manifest, &next.manifest)?;
+    }
+    if affects_items {
+        for item in &rewritten {
             changes.push(crud::write(
                 next.item_path(item.id),
                 item.to_markdown(&next.manifest)?,
@@ -262,6 +285,55 @@ pub fn update_schema(
         changes,
         next,
     )
+}
+
+/// Whether `field` in the replacement schema drops a choice its
+/// predecessor declared (or first declares choices at all). Widening and
+/// unrelated option edits are not narrowing.
+fn narrows_choices(old: &ListManifest, field: &Field) -> bool {
+    let Ok(Some(next)) = crate::query::choices(field) else {
+        return false;
+    };
+    let Some(was) = old.fields.iter().find(|was| was.key == field.key) else {
+        return false;
+    };
+    match crate::query::choices(was) {
+        Ok(Some(was)) => was.iter().any(|choice| !next.contains(choice)),
+        _ => true,
+    }
+}
+
+/// Whatever else a schema change does, no Item may end up outside the new
+/// `choices` of a Field that was narrowed; the offenders are named by ULID.
+/// Items already outside an unchanged or widened choice set are tolerated,
+/// as reads tolerate them.
+fn within_choices(
+    items: &[ItemDocument],
+    old: &ListManifest,
+    next: &ListManifest,
+) -> Result<(), Error> {
+    let narrowed = ListManifest {
+        fields: next
+            .fields
+            .iter()
+            .filter(|field| narrows_choices(old, field))
+            .cloned()
+            .collect(),
+        ..next.clone()
+    };
+    let offenders: Vec<String> = items
+        .iter()
+        .filter(|item| item.check_choices(&narrowed).is_err())
+        .map(|item| item.id.to_string())
+        .collect();
+    if offenders.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Validation(format!(
+            "narrowed choices exclude Items: {}",
+            offenders.join(", ")
+        )))
+    }
 }
 
 /// Rename the manifest and every Item path together, preserving all ULIDs.
