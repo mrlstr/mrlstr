@@ -21,10 +21,11 @@ The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
 Tauri 2 shell remain scaffolds.
 The core `agents` module stores Agents, Grants, Paused, and Audit Events in
 the Profile's private `grants.db`, verifies argon2id-hashed Agent Tokens, and
-runs the Pairing Request state machine (codes, lockout, expiry, flood limits);
-no server or desktop page drives it yet.
-No authentication, pairing, sync, or
-production agent access yet.
+runs the Pairing Request state machine (codes, lockout, expiry, flood limits).
+`mrlstr_mcp::serve_http` serves one Profile over loopback Streamable HTTP
+with bearer verification, Host and Origin checks, body and rate caps, and the
+`mcp.json` discovery file; its tools still fail closed until the dispatch
+boundary lands. No pairing over MCP, sync, or production agent access yet.
 The stdio executable serves the scaffold directly; authenticated forwarding
 to the desktop's loopback HTTP endpoint is reserved for M3.
 The disposable format-2 SQLite index supports transactional incremental

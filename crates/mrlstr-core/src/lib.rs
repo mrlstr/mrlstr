@@ -36,6 +36,7 @@ pub use actor::{Actor, ActorId, ActorKind, Clock};
 pub use agents::{
     AgentInput, AgentSession, AgentSummary, Agents, AuditEvent, GrantChoice, IssuedToken,
     PairingCode, PairingRequestSummary, PairingState, PairingTicket, authenticate,
+    authenticate_cached,
 };
 pub use commit::{
     Batch, CommitMeta, CommitRequest, FileChange, ObjectCategory, Op, WriteResult, Writer,

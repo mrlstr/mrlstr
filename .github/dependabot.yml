@@ -9,7 +9,7 @@ updates:
       # Listed before rust: Dependabot assigns each dependency to the first
       # matching group, so these bumps arrive in their own PR (see deny.toml).
       security-review:
-        patterns: ["git2", "rmcp", "rusqlite", "argon2", "zeroize", "keyring", "rand", "getrandom", "sha2", "chacha20poly1305", "base64"]
+        patterns: ["git2", "rmcp", "rusqlite", "argon2", "zeroize", "keyring", "rand", "getrandom", "sha2", "chacha20poly1305", "base64", "axum", "tower-http"]
       rust:
         patterns: ["*"]
   - package-ecosystem: npm

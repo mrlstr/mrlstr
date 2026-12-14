@@ -490,6 +490,21 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
     Ok(session)
 }
 
+/// The cached session for a presented token, or `None` on a miss.
+///
+/// Touches neither the database nor argon2id, so a caller can tell a warm
+/// bearer from a cold one before spending pre-auth budget on it. A hit is
+/// subject to the same constant-time digest comparison, token-id binding,
+/// and ten-minute TTL as [`authenticate`].
+pub fn authenticate_cached(agents: &Agents, presented: &str) -> Option<Arc<AgentSession>> {
+    let parsed = token::parse(presented)?;
+    let digest = token::digest(presented);
+    let mut cache = agents.cache();
+    let session = agents.cached(&mut cache, &digest, parsed.id)?;
+    agents.cache_hits.fetch_add(1, Ordering::Relaxed);
+    Some(session)
+}
+
 struct TokenRow {
     secret_hash: Zeroizing<String>,
     agent_id: String,
