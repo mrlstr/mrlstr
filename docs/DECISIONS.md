@@ -2,6 +2,16 @@
 
 Design questions settled in conversation. Each entry says what was decided and why; ADRs under docs/adr/ hold the hard-to-reverse ones.
 
+## 2026-12-14: #57, #58, #59 stdio bridge, S0 matrix, docs (closes #34)
+
+- `mrlstr-mcp-stdio` is a library plus a thin `main`, so the bridge is tested in process against an axum stand-in (`tests/bridge.rs`) rather than by spawning the binary; the `TokenStore` trait lets tests substitute the OS keychain. Real runs use `keyring` 4 with the `v1` feature (native stores only); the spec text said `keyring` 3 and now says 4.
+- `reqwest` 0.13 with no default features is the bridge's HTTP client at runtime (it was already a dev-dependency). It joins the review-on-bump list and the Dependabot `security-review` group; provenance is in SECURITY-MODEL.
+- The spec's error table is authoritative over the ticket's "a 401 is passed through unchanged": a 401 becomes JSON-RPC `-32001 NOT_PAIRED` on the request's id. Beyond the table, a transport failure other than a refused connection maps to `-32006 TRANSPORT` and any other HTTP status to `-32000 HTTP_ERROR` with the status in `data`; no response body text is forwarded for failures, so a server message can never leak through the bridge.
+- Session calls come back as SSE; the bridge unwraps the one `data:` line into plain JSON for the stdio client, since the spec's "byte for byte" is about the JSON-RPC payload, not the HTTP framing. A plain JSON body is forwarded untouched.
+- An over-long stdio line (above the server's 1 MiB body cap) is refused locally with the same `PAYLOAD_TOO_LARGE` mapping, without sending it.
+- `pair_complete` is learned only from a successful result (`isError` absent) whose `structuredContent.token` starts with `mrl_`; a failed keychain write keeps the token for the session and the next run pairs again.
+- The `INTERNAL` detail deferred from #51 now goes through the `log` facade at the one mapping site (`mrlstr_mcp::error::map`); the serving desktop window installs an owner-only `desktop.log` under the Profile's private state directory at Warn level. Observer windows and the bridge install nothing.
+- S0 matrix: every bullet in SECURITY-MODEL "Verified in tests" now names an existing test; `pathspec_refuses_space_manifest_and_traversal` was added to `mrlstr-core/tests/permissions.rs` (it had been covered under other names) and the two bridge tests under T12.
 ## 2026-12-14: #55, #56 desktop IPC and the Agents page
 
 - The twelve commands are plain methods on `AppState` (`apps/desktop/src-tauri/src/agents_page.rs`); `lib.rs` wraps each as a `#[tauri::command]` that runs it on `spawn_blocking`. Tests drive `AppState` directly against a real Profile and server without Tauri, so the command surface, observer mode, and secret handling are covered by `cargo nextest` on every platform.
@@ -336,7 +346,7 @@ Design questions settled in conversation. Each entry says what was decided and w
   - `subtle` 2, dalek-cryptography, feature `std`: constant-time comparison of cache digests.
   - `zeroize` 1, RustCrypto (utils), feature `alloc`: `Zeroizing` buffers for the token, the secret, and the stored hash while it is in memory.
 - argon2 0.6 over the ticket's 0.5: the versions policy in AGENTS.md says latest stable major, and 0.6.0 is current. The spec now names 0.6. The 0.6 API differences (`hash_password_with_salt`, `phc::PasswordHash`) stay inside `agents/token.rs`.
-- Review on bump: `git2`, `rmcp`, `rusqlite`, `argon2`, `zeroize`, `keyring`, `rand`, and `getrandom` are listed in a `deny.toml` comment and in a Dependabot cargo group `security-review` placed before the catch-all `rust` group, so their bumps arrive in a separate PR. `keyring` is listed ahead of T12 adding it.
+- Review on bump: `git2`, `rmcp`, `rusqlite`, `argon2`, `zeroize`, `keyring`, `rand`, and `getrandom` are listed in a `deny.toml` comment and in a Dependabot cargo group `security-review` placed before the catch-all `rust` group, so their bumps arrive in a separate PR. `reqwest` joined the list when the stdio bridge made it a runtime dependency.
 - A gitleaks rule `mrlstr-agent-token` matches the token shape. Tests generate tokens at run time; no literal token is written in the tree.
 - The base32 encoder (RFC 4648, lowercase, no padding) is hand-rolled in the module and tested against the RFC vectors, rather than adding an encoding crate.
 - Time source seam: `Agents::with_time_source`, `counters()` (cache hits, token row lookups, argon2id verifications), and `cache_keys()` are doc-hidden and gated by the non-default `test-seams` feature. A self dev-dependency enables it for integration tests only; production dependencies have no clock override or digest inspection API.

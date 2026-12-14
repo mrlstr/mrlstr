@@ -17,17 +17,18 @@ tree-diff permission check. Profile/Space creation, List/Field/Item CRUD,
 fractional ordering, and same- or cross-Space moves use that write seam.
 Secret envelopes are reserved only;
 encryption is not implemented. Completable Lists support optional `done`.
-The fail-closed MCP registry, empty sync modules, and vanilla TypeScript + Vite
-Tauri 2 shell remain scaffolds.
+Empty sync modules remain scaffolds.
 The core `agents` module stores Agents, Grants, Paused, and Audit Events in
 the Profile's private `grants.db`, verifies argon2id-hashed Agent Tokens, and
 runs the Pairing Request state machine (codes, lockout, expiry, flood limits).
 `mrlstr_mcp::serve_http` serves one Profile over loopback Streamable HTTP
-with bearer verification, Host and Origin checks, body and rate caps, and the
-`mcp.json` discovery file; its tools still fail closed until the dispatch
-boundary lands. No pairing over MCP, sync, or production agent access yet.
-The stdio executable serves the scaffold directly; authenticated forwarding
-to the desktop's loopback HTTP endpoint is reserved for M3.
+with bearer verification, Host and Origin checks, body and rate caps, the
+`mcp.json` discovery file, pairing over MCP, and eighteen tools behind the
+Grant-checked dispatch boundary. The desktop app's Agents page approves
+pairing, issues and revokes Agents, edits Grants, pauses all Agents, and shows
+the audit trail. `mrlstr-mcp-stdio` forwards a stdio client to that loopback
+server, keeping the Agent Token in the OS keychain; the committed `.mcp.json`
+and `skills/mrlstr/SKILL.md` configure Claude Code. No sync yet.
 The disposable format-2 SQLite index supports transactional incremental
 synchronization, rebuilds, three-valued Index State, and presence-only Secret
 Fields. ReaderFactory opens independent IndexReader handles without taking the
@@ -46,7 +47,7 @@ paging. Saved Views and the release pipeline remain separate M2 work.
   foundation, Profile persistence (`profile`), Space creation/discovery (`space`),
   List/Field CRUD (`list`), Item CRUD and moves (`item`), fractional ordering
   (`fractional`), and profile paths (MIT).
-- `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP scaffold (MIT).
+- `crates/mrlstr-mcp` and `crates/mrlstr-mcp-stdio`: MCP server and stdio bridge (MIT).
 - `crates/mrlstr-sync`: future Backups and Devices (FSL-1.1-MIT).
 - `apps/desktop`: desktop shell (FSL-1.1-MIT).
 - `docs/adr`: architectural decisions.

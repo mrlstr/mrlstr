@@ -177,7 +177,7 @@ later milestone.
 |---|---|---|---|
 | S | Fake update server or tampered package | Tauri updater signatures; signing key generated offline; public key in the repository | M2 gate |
 | T | Unsigned platform binaries | macOS notarization and Windows signing before any build leaves the maintainer's machine | M2 gate, M3 done criteria |
-| T | Supply chain compromise | SHA-pinned Actions, build provenance attestation, SBOM, `cargo deny`, review on bump for `argon2`, `zeroize`, `rmcp`, `keyring`, `rand`, `getrandom` | M0 shipped (S1), M3 T2 (review list) |
+| T | Supply chain compromise | SHA-pinned Actions, build provenance attestation, SBOM, `cargo deny`, review on bump for `argon2`, `zeroize`, `rmcp`, `keyring`, `reqwest`, `rand`, `getrandom` | M0 shipped (S1), M3 T2 (review list) |
 | D | Rollback to a vulnerable version | updater refuses versions older than installed | M2 gate |
 
 ## Verified in tests
@@ -324,3 +324,18 @@ the server tests. It never ships; review bumps for test behaviour only.
 
 Report vulnerabilities through the process in [SECURITY.md](SECURITY.md):
 GitHub private vulnerability reporting, 90-day disclosure window.
+
+## stdio bridge dependency provenance
+
+keyring 4 (Open Source Contributors, https://github.com/open-source-cooperative/keyring-rs,
+MIT OR Apache-2.0) comes from crates.io with Cargo.lock checksums, built with
+only the `v1` feature: the Apple keychain, Windows credential manager, and
+Secret Service native stores, with no file-backed fallback. The stdio bridge
+stores one Agent Token per `<profile>/<client>` under service `mrlstr`, so
+the token never lives in `.mcp.json` or any file this repository ships.
+reqwest 0.13 (Sean McArthur, https://github.com/seanmonstar/reqwest,
+MIT OR Apache-2.0) is the bridge's HTTP client with no default features, so
+no TLS, proxy, cookie, or compression code paths are compiled in; the bridge
+refuses any URL that is not plain HTTP on exactly `127.0.0.1`. Both crates sit
+in the review-on-bump list in `deny.toml` and the Dependabot `security-review`
+group, and `cargo deny` checks their advisories and licenses on every push.

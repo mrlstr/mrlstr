@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "mrlstr": {
+      "type": "stdio",
+      "command": "mrlstr-mcp-stdio",
+      "args": ["--client", "claude"]
+    }
+  }
+}
