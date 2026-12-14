@@ -31,16 +31,23 @@ const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 pub fn launch(args: impl Iterator<Item = String>) -> Launch {
     let path = locate_profile(args)?;
     let profile = Arc::new(open_profile(&path)?);
-    let agents = Arc::new(agents::open(&profile)?);
-    let serve = mrlstr_mcp::serve_http(Arc::clone(&profile), Arc::clone(&agents), LOOPBACK);
-    let server = match tauri::async_runtime::block_on(serve) {
-        Ok(handle) => Some(handle),
+    // Taking mcp.lock decides the mode before grants.db is touched, so an
+    // observer never creates, migrates, or writes the serving window's store.
+    let lock = match mrlstr_mcp::try_lock(&profile) {
+        Ok(lock) => Some(lock),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => None,
         Err(error) => return Err(error.into()),
     };
-    Ok(Arc::new(AppState::new(profile, agents, server)))
+    let Some(lock) = lock else {
+        let agents = Arc::new(agents::open_read_only(&profile)?);
+        return Ok(Arc::new(AppState::new(profile, agents, None)));
+    };
+    let agents = Arc::new(agents::open(&profile)?);
+    let serve =
+        mrlstr_mcp::serve_http_locked(Arc::clone(&profile), Arc::clone(&agents), LOOPBACK, lock);
+    let server = tauri::async_runtime::block_on(serve)?;
+    Ok(Arc::new(AppState::new(profile, agents, Some(server))))
 }
-
 /// Open the local desktop window.
 ///
 /// # Errors

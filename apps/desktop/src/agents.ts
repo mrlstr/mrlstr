@@ -131,19 +131,46 @@ export class AgentsPage {
     } catch {
       return;
     }
-    const ids = requests.map((request) => request.id).join(",");
-    if (ids === this.lastRequestIds && byId<HTMLUListElement>("pairing-list").childElementCount === requests.length) return;
-    this.lastRequestIds = ids;
     const list = byId<HTMLUListElement>("pairing-list");
-    list.replaceChildren(...requests.map((request) => this.pairingCard(request)));
-    byId<HTMLParagraphElement>("pairing-empty").hidden = requests.length > 0;
-    byId<HTMLButtonElement>("deny-all").hidden = requests.length === 0;
+    const existing = new Map<string, HTMLLIElement>();
+    for (const child of list.children) {
+      const card = child as HTMLLIElement;
+      if (card.dataset.requestId) existing.set(card.dataset.requestId, card);
+    }
+    // Cards being read (a revealed code) or edited (Grant choices) survive a
+    // poll; only cards whose request changed state are rebuilt.
+    const next: HTMLLIElement[] = [];
+    for (const request of requests) {
+      const card = existing.get(request.id);
+      if (card && (card.dataset.reveal === "1" || card.dataset.state === request.state)) {
+        next.push(card);
+        existing.delete(request.id);
+      } else {
+        next.push(this.pairingCard(request));
+      }
+    }
+    for (const card of existing.values()) {
+      if (card.dataset.reveal === "1") next.unshift(card);
+    }
+    const ids = next.map((card) => card.dataset.requestId).join(",");
+    const changed = ids !== this.lastRequestIds;
+    this.lastRequestIds = ids;
+    if (changed || next.length !== list.childElementCount) {
+      list.replaceChildren(...next);
+      byId<HTMLParagraphElement>("pairing-empty").hidden = next.length > 0;
+      byId<HTMLButtonElement>("deny-all").hidden = requests.length === 0;
+    }
+    if (changed) {
+      // A request that left the list may have completed pairing or been denied
+      // elsewhere, so the Agents and audit sections are stale too.
+      await Promise.all([this.refreshAgents(), this.refreshAudit()]);
+    }
   }
 
   private pairingCard(request: PairingRequestView): HTMLLIElement {
     const card = el("li", { className: "card" });
     card.dataset.requestId = request.id;
-    const meta = el("p", { className: "meta" }, [
+    card.dataset.state = request.state;    const meta = el("p", { className: "meta" }, [
       el("span", { text: request.instance ? `Instance ${request.instance}` : "No instance" }),
       el("span", { text: request.client_hint ?? "No client details" }),
       el("span", { text: `Asked ${when(request.created)}` }),
@@ -198,6 +225,7 @@ export class AgentsPage {
       el("p", { className: "code" }, [el("code", { text: code })]),
       el("button", { type: "button", text: "Done" }),
     ]);
+    card.dataset.reveal = "1";
     card.replaceChildren(
       el("header", {}, [el("span", { className: "name", text: request.name })]),
       reveal,
@@ -206,15 +234,18 @@ export class AgentsPage {
     const done = reveal.querySelector("button");
     done?.focus();
     done?.addEventListener("click", async () => {
+      // The code leaves the DOM now, whether or not the refresh succeeds.
       this.announce.textContent = "";
+      card.remove();
       this.lastRequestIds = "";
+      byId<HTMLButtonElement>("deny-all").focus();
       await this.refreshRequests();
     });
   }
-
   private async denyAll(): Promise<void> {
     try {
       await ipc.pairingDenyAll();
+      for (const card of byId<HTMLUListElement>("pairing-list").querySelectorAll<HTMLLIElement>("[data-reveal]")) card.remove();
       this.lastRequestIds = "";
       await this.refreshRequests();
       this.announce.textContent = "Every pairing request was denied.";
@@ -239,9 +270,13 @@ export class AgentsPage {
       if (existing) {
         check.checked = true;
         level.disabled = false;
-        level.value = existing.level === "read" ? "read" : "write";
-      }
-      if (space.read_only) {
+        if (existing.level === "propose") {
+          // Propose cannot be chosen here yet; keep it rather than silently
+          // turning it into Write when another Space is edited.
+          level.prepend(el("option", { value: "propose", text: "Propose (current)" }));
+        }
+        level.value = existing.level;
+      }      if (space.read_only) {
         level.value = "read";
       }
       check.addEventListener("change", () => {

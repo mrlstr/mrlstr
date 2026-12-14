@@ -66,6 +66,22 @@ CREATE TABLE settings (
 /// Ordered schema migrations; entry `n` produces `user_version` `n + 1`.
 const MIGRATIONS: &[&str] = &[V1];
 
+/// Refuse a database written by a newer schema without touching it.
+///
+/// # Errors
+/// Returns [`Error::Format`] for a newer schema and [`Error::Index`] for
+/// SQLite failures.
+pub(super) fn check_version(connection: &Connection) -> Result<(), Error> {
+    let current: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let supported = u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX);
+    if current > supported {
+        return Err(Error::Format {
+            found: current,
+            supported,
+        });
+    }
+    Ok(())
+}
 /// Apply every migration above the stored `user_version`.
 ///
 /// # Errors

@@ -147,8 +147,37 @@ impl fmt::Debug for ServerHandle {
     }
 }
 
-/// Serve one Profile's Agents over loopback Streamable HTTP.
+/// Take `mcp.lock` for the Profile's state root without binding anything,
+/// so a caller can decide between serving and observing before it opens
+/// `grants.db`. Pass the result to [`serve_http_locked`].
 ///
+/// # Errors
+/// [`Error::Io`] with kind `WouldBlock` when another instance holds the
+/// lock; filesystem errors otherwise.
+pub fn try_lock(profile: &Profile) -> Result<McpLock, Error> {
+    let root = state_root(profile)?;
+    create_private_dir(&root)?;
+    Ok(McpLock(take_lock(&root)?))
+}
+
+/// The held `mcp.lock`; dropping it releases the lock.
+#[derive(Debug)]
+pub struct McpLock(File);
+
+/// [`serve_http`] with a lock already taken by [`try_lock`].
+///
+/// # Errors
+/// As [`serve_http`], except that the lock cannot fail.
+pub async fn serve_http_locked(
+    profile: Arc<Profile>,
+    agents: Arc<Agents>,
+    bind: SocketAddr,
+    lock: McpLock,
+) -> Result<ServerHandle, Error> {
+    serve_inner(profile, agents, bind, Limits::default(), Some(lock.0)).await
+}
+
+/// Serve one Profile's Agents over loopback Streamable HTTP.///
 /// `bind` must be `127.0.0.1`; port 0 reuses the port recorded in
 /// `grants.db` when it is still free, else a fresh one, and records the
 /// result. The returned handle holds `mcp.lock`; a second caller in the
@@ -175,6 +204,16 @@ pub async fn serve_http_with(
     bind: SocketAddr,
     limits: Limits,
 ) -> Result<ServerHandle, Error> {
+    serve_inner(profile, agents, bind, limits, None).await
+}
+
+async fn serve_inner(
+    profile: Arc<Profile>,
+    agents: Arc<Agents>,
+    bind: SocketAddr,
+    limits: Limits,
+    held: Option<File>,
+) -> Result<ServerHandle, Error> {
     if bind.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
         return Err(Error::Validation(
             "the MCP server binds 127.0.0.1 only".into(),
@@ -189,7 +228,10 @@ pub async fn serve_http_with(
         .ok_or_else(|| Error::Validation("profile directory needs a name".into()))?
         .to_owned();
     create_private_dir(&root)?;
-    let lock = Arc::new(take_lock(&root)?);
+    let lock = Arc::new(match held {
+        Some(file) => file,
+        None => take_lock(&root)?,
+    });
     let recorded = if bind.port() == 0 {
         agents.port()?
     } else {

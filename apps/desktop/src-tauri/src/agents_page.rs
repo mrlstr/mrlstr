@@ -74,7 +74,7 @@ impl From<Error> for IpcError {
 pub struct GrantView {
     /// The granted Space.
     pub space_id: String,
-    /// `read` or `write` from the page; `propose` may appear on existing Agents.
+    /// `read`, `propose`, or `write`; the page itself only offers Read and Write.
     pub level: String,
 }
 
@@ -348,8 +348,14 @@ fn grant_choices(grants: &[GrantView]) -> Result<Vec<GrantChoice>, IpcError> {
             let level = match grant.level.as_str() {
                 "read" => GrantLevel::Read,
                 "write" => GrantLevel::Write,
-                // Propose arrives with Proposals in M4; the page offers two levels.
-                _ => return Err(IpcError::validation("level must be read or write")),
+                // The page offers Read and Write; Propose is accepted so an
+                // existing Propose Grant survives a save that edits another Space.
+                "propose" => GrantLevel::Propose,
+                _ => {
+                    return Err(IpcError::validation(
+                        "level must be read, propose, or write",
+                    ));
+                }
             };
             Ok(GrantChoice {
                 space_id: parse_ulid(&grant.space_id, "space_id")?,

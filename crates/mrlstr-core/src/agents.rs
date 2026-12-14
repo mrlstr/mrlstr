@@ -398,6 +398,54 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
     })
 }
 
+/// Open an existing `grants.db` read-only, for a window that does not serve
+/// Agents. Nothing is created, migrated, or written: a missing database is
+/// [`Error::NotFound`], a newer schema is [`Error::Format`], and every
+/// mutating method fails with a SQLite read-only error.
+///
+/// # Errors
+/// [`Error::NotFound`] without a database, [`Error::Format`] for a newer
+/// schema, [`Error::Validation`] if it belongs to another Profile, and
+/// [`Error::Index`] for SQLite failures.
+pub fn open_read_only(profile: &Profile) -> Result<Agents, Error> {
+    let path = profile.paths().state.join(GRANTS_DB);
+    if !path.is_file() {
+        return Err(Error::NotFound);
+    }
+    let connection = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    schema::check_version(&connection)?;
+    let owner: Option<String> = connection
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'profile_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if owner.is_some_and(|owner| owner != profile.manifest().id.to_string()) {
+        return Err(Error::Validation(
+            "grants database belongs to another Profile".into(),
+        ));
+    }
+    Ok(Agents {
+        connection: Mutex::new(connection),
+        cache: Mutex::new(Cache::default()),
+        data: profile.paths().data.clone(),
+        now: Box::new(Instant::now),
+        wall: Box::new(Timestamp::now),
+        #[cfg(feature = "test-seams")]
+        cold_verification_hook: None,
+        #[cfg(feature = "test-seams")]
+        completion_hook: None,
+        revoke_hook: Mutex::new(None),
+        lookups: AtomicU64::new(0),
+        verifications: AtomicU64::new(0),
+        cache_hits: AtomicU64::new(0),
+    })
+}
 fn create_private_file(path: &Path) -> Result<(), Error> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);

@@ -73,7 +73,7 @@ impl Setup {
     }
 
     fn observer(&self) -> TestResult<AppState> {
-        let agents = self.agents()?;
+        let agents = Arc::new(agents::open_read_only(&self.profile)?);
         Ok(AppState::new(Arc::clone(&self.profile), agents, None))
     }
 }
@@ -163,13 +163,15 @@ fn serving_window_runs_every_command_and_leaks_no_secret() -> TestResult {
     );
     assert!(!json.to_string().contains(&token));
 
-    let bad = state.agent_create("X", None, &[grant(&setup.spaces[0], "propose")]);
+    let bad = state.agent_create("X", None, &[grant(&setup.spaces[0], "admin")]);
     assert_eq!(bad.err().map(|error| error.code), Some("VALIDATION"));
     let bad = state.agent_set_grants("nope", &[]);
     assert_eq!(bad.err().map(|error| error.code), Some("VALIDATION"));
 
     state.agent_set_grants(&listed[0].id, &[grant(&setup.spaces[1], "write")])?;
     assert_eq!(state.agents_list()?[0].grants[0].level, "write");
+    state.agent_set_grants(&listed[0].id, &[grant(&setup.spaces[1], "propose")])?;
+    assert_eq!(state.agents_list()?[0].grants[0].level, "propose");
 
     let ticket = agents.pair_request(AgentInput {
         name: "Scout".into(),
@@ -242,6 +244,18 @@ fn observer_window_refuses_every_mutating_command() -> TestResult {
         assert_eq!(result.err().map(|error| error.code), Some("DISABLED"));
     }
     assert!(state.agents_list()?[0].revoked_at.is_none());
+    // The read-only store refuses writes even if a caller bypassed the guard.
+    let direct = agents::open_read_only(&setup.profile)?
+        .set_paused(true, &Actor::human(setup.profile.manifest()));
+    assert!(direct.is_err());
+    Ok(())
+}
+
+#[test]
+fn observer_without_a_store_is_not_found() -> TestResult {
+    let setup = Setup::new()?;
+    let missing = agents::open_read_only(&setup.profile);
+    assert!(matches!(missing, Err(mrlstr_core::Error::NotFound)));
     Ok(())
 }
 

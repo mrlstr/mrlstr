@@ -10,7 +10,9 @@ pub mod tools;
 
 pub use dispatch::Context;
 pub use error::ToolError;
-pub use http::{Limits, ServerHandle, serve_http, serve_http_with};
+pub use http::{
+    Limits, McpLock, ServerHandle, serve_http, serve_http_locked, serve_http_with, try_lock,
+};
 
 use std::{
     future::{Future, ready},

@@ -29,7 +29,7 @@ export function installMock(): void {
       revoked_at: null,
       grants: [
         { space_id: spaces[0].id, level: "write" },
-        { space_id: spaces[1].id, level: "read" },
+        { space_id: spaces[1].id, level: "propose" },
       ],
     },
     {
@@ -72,6 +72,10 @@ export function installMock(): void {
       case "agents_list":
         return agents as T;
       case "pairing_requests_list":
+        // A late arrival, so polling has something to reconcile against.
+        if (new URLSearchParams(location.search).has("late") && counter++ === 2) {
+          requests.push({ id: "req-late", name: "Late Agent", instance: null, client_hint: null, created: iso(0), expires: iso(600_000), state: "pending" });
+        }
         return requests as T;
       case "audit_recent":
         return audit as T;
