@@ -199,8 +199,13 @@ pub async fn serve_http_with(
     let port = listener.local_addr()?.port();
     agents.set_port(port)?;
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let context = Arc::new(crate::Context {
+        profile: Arc::clone(&profile),
+        agents: Arc::clone(&agents),
+        profile_name: profile_name.clone(),
+    });
     let shared = Arc::new(Shared::new(
-        Arc::clone(&agents),
+        context,
         port,
         limits,
         Arc::new(lock),

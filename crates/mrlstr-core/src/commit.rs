@@ -618,7 +618,18 @@ impl<'a> Writer<'a> {
         reject_case_aliases(&repository, head.as_ref(), &request.changes)?;
         check_space_manifest(&manifest, &request.changes)?;
         let requested = requested_changes(head.as_ref(), &request.changes)?;
-        grant.check(&requested)?;
+        grant.check_commit(&requested, |path| {
+            let bytes = request.changes.iter().find_map(|change| match change {
+                FileChange::Write { path: at, bytes }
+                | FileChange::Rename { to: at, bytes, .. }
+                    if at == path =>
+                {
+                    Some(bytes.as_slice())
+                }
+                _ => None,
+            });
+            fresh_list(&repository, head.as_ref(), bytes)
+        })?;
         confirm_deletions(actor, &manifest, request, &requested)?;
         if requested.is_empty() {
             return Err(Error::Validation("no changes to commit".into()));
@@ -682,7 +693,18 @@ impl<'a> Writer<'a> {
         }
 
         // (g) permission and deletion confirmation on the actual diff
-        grant.check(&changes)?;
+        grant.check_commit(&changes, |path| {
+            let blob = candidate
+                .get_path(Path::new(path))
+                .ok()
+                .map(|entry| repository.find_blob(entry.id()))
+                .transpose()?;
+            fresh_list(
+                &repository,
+                head_tree.as_ref(),
+                blob.as_ref().map(git2::Blob::content),
+            )
+        })?;
         confirm_deletions(actor, &manifest, request, &changes)?;
 
         // (h) publish
@@ -861,6 +883,27 @@ fn confirm_deletions(
 }
 
 /// The path changes a validated request implies relative to HEAD.
+/// Whether a List manifest with content `bytes` names a ULID that no List in
+/// `head` has. Missing or undecodable content is not fresh: the ADR 0004
+/// exception never lifts a level on guesswork, so such a Commit is refused
+/// at the manifest's rule level.
+fn fresh_list(
+    repository: &Repository,
+    head: Option<&Tree<'_>>,
+    bytes: Option<&[u8]>,
+) -> Result<bool, Error> {
+    let Some(text) = bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        return Ok(false);
+    };
+    let Some(id) = crate::history::manifest_id(text).ok().flatten() else {
+        return Ok(false);
+    };
+    match head {
+        None => Ok(true),
+        Some(tree) => Ok(crate::history::find_list(repository, tree, id)?.is_none()),
+    }
+}
+
 fn requested_changes(
     head: Option<&Tree<'_>>,
     changes: &[FileChange],

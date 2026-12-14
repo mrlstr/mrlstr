@@ -170,6 +170,7 @@ struct CacheEntry {
 /// is a rate-limit and connection key that is never logged.
 pub struct AgentSession {
     actor: Actor,
+    instance: Option<String>,
     token_id: String,
     grants: Vec<Grant>,
     issued: Instant,
@@ -190,6 +191,11 @@ impl AgentSession {
     /// The Agent ULID.
     pub fn agent_id(&self) -> Ulid {
         self.actor.identity().ulid()
+    }
+
+    /// The Agent's instance label, if it gave one when pairing.
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// Rate-limit and connection key; not secret, but never logged or audited.
@@ -429,7 +435,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
         // revoked Agent's token, or a revoked token of a live Agent, pass.
         connection
             .query_row(
-                "SELECT t.secret_hash, a.id, a.name
+                "SELECT t.secret_hash, a.id, a.name, a.instance
                  FROM tokens t JOIN agents a ON a.id = t.agent_id
                  WHERE t.id = ?1 AND t.revoked_at IS NULL AND a.revoked_at IS NULL",
                 [parsed.id],
@@ -438,6 +444,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
                         secret_hash: Zeroizing::new(row.get(0)?),
                         agent_id: row.get(1)?,
                         name: row.get(2)?,
+                        instance: row.get(3)?,
                     })
                 },
             )
@@ -459,6 +466,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
                 id: agent_id,
                 name: row.name,
             },
+            instance: row.instance,
             token_id: parsed.id.to_owned(),
             grants: grants
                 .into_iter()
@@ -513,6 +521,7 @@ struct TokenRow {
     secret_hash: Zeroizing<String>,
     agent_id: String,
     name: String,
+    instance: Option<String>,
 }
 
 fn touch_last_used(connection: &Connection, id: &str) -> Result<(), Error> {
@@ -1275,6 +1284,7 @@ mod tests {
                 id: Ulid::generate(),
                 name: "Scout".into(),
             },
+            instance: None,
             token_id: "stored-id".into(),
             grants: vec![],
             issued: Instant::now(),

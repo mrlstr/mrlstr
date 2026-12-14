@@ -147,12 +147,13 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn new(
-        agents: Arc<Agents>,
+        context: Arc<crate::Context>,
         port: u16,
         limits: Limits,
         lock: Arc<File>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let agents = Arc::clone(&context.agents);
         let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         let origins = vec![
             "null".to_owned(),
@@ -176,10 +177,17 @@ impl Shared {
             config
         };
         let session_manager = Arc::new(LocalSessionManager::default());
-        let sessions =
-            StreamableHttpService::new(|| Ok(Server), Arc::clone(&session_manager), config(true));
+        let server = Server::new(context);
+        let sessions = {
+            let server = server.clone();
+            StreamableHttpService::new(
+                move || Ok(server.clone()),
+                Arc::clone(&session_manager),
+                config(true),
+            )
+        };
         let stateless = StreamableHttpService::new(
-            || Ok(Server),
+            move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
             config(false),
         );

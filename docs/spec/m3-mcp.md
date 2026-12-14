@@ -527,7 +527,8 @@ Limits (D10): at most 500 Items or ids per batch tool call (`VALIDATION`);
 token (429). Core's 1 MiB per file and 16 MiB per Commit still apply; a
 batch over core's 16 MiB cap is `VALIDATION` from core even under 500 Items.
 
-List manifests (ADR 0004): `Grant::check` gives a `lists/<slug>/_list.toml`
+List manifests (ADR 0004): `Grant::check_commit` (the Writer's check; the
+plain `Grant::check` lifts nothing) gives a `lists/<slug>/_list.toml`
 whose tree-diff `ChangeKind` is `Added` the Grant level, only if no List
 with the same ULID exists in HEAD, so a Write Agent can create a List but
 cannot reuse an existing List's id under a new slug. This is a core change
