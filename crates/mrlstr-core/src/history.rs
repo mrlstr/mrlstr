@@ -1243,7 +1243,7 @@ fn files_under(
 ///
 /// # Errors
 /// [`Error::Parse`] for text that is not TOML.
-fn manifest_id(text: &str) -> Result<Option<Ulid>, Error> {
+pub(crate) fn manifest_id(text: &str) -> Result<Option<Ulid>, Error> {
     let raw: toml::Table = toml::from_str(text)?;
     Ok(raw
         .get("id")
@@ -1265,7 +1265,7 @@ fn lenient_manifest_id(repository: &Repository, blob: git2::Oid) -> Option<Ulid>
 /// # Errors
 /// A manifest that is not UTF-8 or not TOML fails the lookup instead of
 /// being taken for another List.
-fn find_list(
+pub(crate) fn find_list(
     repository: &Repository,
     tree: &Tree<'_>,
     id: Ulid,

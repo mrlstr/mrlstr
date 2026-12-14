@@ -618,7 +618,19 @@ impl<'a> Writer<'a> {
         reject_case_aliases(&repository, head.as_ref(), &request.changes)?;
         check_space_manifest(&manifest, &request.changes)?;
         let requested = requested_changes(head.as_ref(), &request.changes)?;
-        grant.check(&requested)?;
+        let mut claimed = HashSet::new();
+        grant.check_commit(&requested, |path| {
+            let bytes = request.changes.iter().find_map(|change| match change {
+                FileChange::Write { path: at, bytes }
+                | FileChange::Rename { to: at, bytes, .. }
+                    if at == path =>
+                {
+                    Some(bytes.as_slice())
+                }
+                _ => None,
+            });
+            fresh_list(&repository, head.as_ref(), bytes, &mut claimed)
+        })?;
         confirm_deletions(actor, &manifest, request, &requested)?;
         if requested.is_empty() {
             return Err(Error::Validation("no changes to commit".into()));
@@ -682,7 +694,20 @@ impl<'a> Writer<'a> {
         }
 
         // (g) permission and deletion confirmation on the actual diff
-        grant.check(&changes)?;
+        let mut claimed = HashSet::new();
+        grant.check_commit(&changes, |path| {
+            let blob = candidate
+                .get_path(Path::new(path))
+                .ok()
+                .map(|entry| repository.find_blob(entry.id()))
+                .transpose()?;
+            fresh_list(
+                &repository,
+                head_tree.as_ref(),
+                blob.as_ref().map(git2::Blob::content),
+                &mut claimed,
+            )
+        })?;
         confirm_deletions(actor, &manifest, request, &changes)?;
 
         // (h) publish
@@ -857,6 +882,33 @@ fn confirm_deletions(
         Ok(())
     } else {
         Err(Error::ConfirmationRequired { paths })
+    }
+}
+
+/// Whether a List manifest with content `bytes` is a supported
+/// [`ListManifest`](crate::ListManifest) whose ULID no List in `head` has and
+/// no other manifest added by the same Commit claims. Missing, undecodable,
+/// or future-format content is not fresh: the ADR 0004 exception never lifts
+/// a level on guesswork, so such a Commit is refused at the manifest's rule
+/// level rather than published as a manifest the Space cannot open.
+fn fresh_list(
+    repository: &Repository,
+    head: Option<&Tree<'_>>,
+    bytes: Option<&[u8]>,
+    claimed: &mut HashSet<Ulid>,
+) -> Result<bool, Error> {
+    let Some(text) = bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+        return Ok(false);
+    };
+    let Ok(manifest) = crate::ListManifest::parse(text) else {
+        return Ok(false);
+    };
+    if !claimed.insert(manifest.id) {
+        return Ok(false);
+    }
+    match head {
+        None => Ok(true),
+        Some(tree) => Ok(crate::history::find_list(repository, tree, manifest.id)?.is_none()),
     }
 }
 

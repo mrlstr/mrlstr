@@ -39,7 +39,10 @@ use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use super::BODY_CAP;
-use crate::Server;
+use crate::{
+    Server,
+    error::{PAUSED_HINT, PAUSED_MESSAGE},
+};
 
 /// Mutating tool calls per token id per second.
 pub(crate) const MUTATING_PER_SECOND: u32 = 20;
@@ -80,8 +83,6 @@ const MUTATING_TOOLS: [&str; 6] = [
     "context_delete",
 ];
 const PAUSED_METHODS: [&str; 3] = ["tools/call", "resources/read", "prompts/get"];
-const PAUSED_MESSAGE: &str = "Mr. Lister has paused all Agents";
-const PAUSED_HINT: &str = "ask the user to resume Agents in Mr. Lister";
 
 /// Timing knobs for the pre-auth path; production uses the defaults.
 #[derive(Debug, Clone, Copy)]
@@ -147,12 +148,13 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn new(
-        agents: Arc<Agents>,
+        context: Arc<crate::Context>,
         port: u16,
         limits: Limits,
         lock: Arc<File>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let agents = Arc::clone(&context.agents);
         let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         let origins = vec![
             "null".to_owned(),
@@ -176,10 +178,17 @@ impl Shared {
             config
         };
         let session_manager = Arc::new(LocalSessionManager::default());
-        let sessions =
-            StreamableHttpService::new(|| Ok(Server), Arc::clone(&session_manager), config(true));
+        let server = Server::new(context);
+        let sessions = {
+            let server = server.clone();
+            StreamableHttpService::new(
+                move || Ok(server.clone()),
+                Arc::clone(&session_manager),
+                config(true),
+            )
+        };
         let stateless = StreamableHttpService::new(
-            || Ok(Server),
+            move || Ok(server.clone()),
             Arc::new(LocalSessionManager::default()),
             config(false),
         );

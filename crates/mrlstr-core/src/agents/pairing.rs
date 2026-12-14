@@ -461,6 +461,7 @@ impl Agents {
                 id: agent_id,
                 name: approved.name,
             },
+            instance: approved.instance,
             token_id: generated.id.clone(),
             grants: approved
                 .grants

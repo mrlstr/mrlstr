@@ -38,7 +38,7 @@ fn set(
         value,
         ttl,
         &agent(),
-        &agent_grant(GrantLevel::Read),
+        &agent_grant(GrantLevel::Write),
         clock,
     )?;
     assert_commit(fixture, before, &result, Op::ContextSet)?;
@@ -55,11 +55,38 @@ fn delete(fixture: &Fixture, keys: &[&str]) -> TestResult {
         &fixture.space,
         keys,
         &agent(),
-        &agent_grant(GrantLevel::Read),
+        &agent_grant(GrantLevel::Write),
     )?;
     assert_commit(fixture, before, &result, Op::ContextDelete)
 }
 
+#[test]
+fn read_grant_cannot_set_context() -> TestResult {
+    let fixture = Fixture::initialized()?;
+    let clock = Clock::Fixed {
+        seconds: jiff::Timestamp::now().as_second(),
+        offset_minutes: 0,
+    };
+    set(&fixture, "notes", "shared\n", None, clock)?;
+    let head = fixture.head()?;
+    let read = agent_grant(GrantLevel::Read);
+    let denied = |result: Result<_, Error>| {
+        assert!(
+            matches!(&result, Err(Error::Permission { path, level })
+                if path == "context/notes.md" && *level == RuleLevel::Read),
+            "{result:?}"
+        );
+    };
+    denied(context::set(&fixture.space, "notes", "mine\n", None, &agent(), &read).map(|_| ()));
+    denied(context::delete(&fixture.space, &["notes"], &agent(), &read).map(|_| ()));
+    assert_eq!(fixture.head()?, head, "nothing was committed");
+    assert_eq!(
+        context::get(&fixture.space, "notes", &agent(), &read)?.map(|entry| entry.value),
+        Some("shared\n".into())
+    );
+    assert_eq!(context::all(&fixture.space, &agent(), &read)?.len(), 1);
+    Ok(())
+}
 #[test]
 fn context_ttl_and_rebuild() -> TestResult {
     let fixture = Fixture::initialized()?;
@@ -114,7 +141,12 @@ fn context_ttl_and_rebuild() -> TestResult {
     assert_eq!(context::all(&fixture.space, &agent(), &grant)?, []);
     assert!(!fixture.root().join("context/expired.md").exists());
     assert!(matches!(
-        context::delete(&fixture.space, &["missing"], &agent(), &grant),
+        context::delete(
+            &fixture.space,
+            &["missing"],
+            &agent(),
+            &agent_grant(GrantLevel::Write)
+        ),
         Err(Error::NotFound)
     ));
     fixture.assert_clean()
@@ -131,7 +163,7 @@ fn context_ttl_bounds_and_noop_leave_head_unchanged() -> TestResult {
         "Same",
         None,
         &agent(),
-        &agent_grant(GrantLevel::Read),
+        &agent_grant(GrantLevel::Write),
         common::FIXED,
     );
     assert!(matches!(result, Err(Error::Validation(message)) if message == "no changes to commit"));
@@ -321,7 +353,7 @@ fn context_space_cap_includes_metadata_expired_files_and_replacement() -> TestRe
             &format!("y{fill}"),
             None,
             &agent(),
-            &agent_grant(GrantLevel::Read),
+            &agent_grant(GrantLevel::Write),
             common::FIXED
         ),
         Err(Error::Validation(_))
@@ -570,7 +602,7 @@ fn concurrent_sets_respect_space_cap() -> TestResult {
                         value,
                         None,
                         &agent(),
-                        &agent_grant(GrantLevel::Read),
+                        &agent_grant(GrantLevel::Write),
                     )
                 })
             })
@@ -665,7 +697,7 @@ fn context_entry_values_are_canonical_on_read() -> TestResult {
             "notes\n",
             None,
             &agent(),
-            &agent_grant(GrantLevel::Read),
+            &agent_grant(GrantLevel::Write),
             clock,
         );
         assert!(

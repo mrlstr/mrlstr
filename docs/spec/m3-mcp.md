@@ -304,9 +304,10 @@ with `seq` at or below `max(seq) - 10000` in the same transaction. Audit
 Events record denials (HTTP 401/403/429, `FORBIDDEN_SPACE`, `LEVEL_TOO_LOW`,
 `PAUSED`, `PAIRING_LOCKED`) and security-relevant actions (pairing approved or
 denied, Agent created or revoked, Grants changed, pause toggled). A 413 is
-not audited. Events for 401, 403, 429, and `PAUSED` are coalesced to one row
-per (code, Agent id or `unknown`) per minute carrying a `count`, so a flood
-cannot cycle the ring. `tool` is one of the 18 tool names or `other`, never
+not audited. Every denial code (401, 403, 404, 429, `PAUSED`, and the tool
+codes such as `FORBIDDEN_SPACE`) is coalesced to one row per (code, Agent id
+or `unknown`) per minute carrying a `count`, so a flood cannot cycle the
+ring; only the security-action codes are one row each. `tool` is one of the 18 tool names or `other`, never
 raw request text. No Item content, no token, no token id, no code. No MCP
 tool exposes the audit table.
 
@@ -527,7 +528,8 @@ Limits (D10): at most 500 Items or ids per batch tool call (`VALIDATION`);
 token (429). Core's 1 MiB per file and 16 MiB per Commit still apply; a
 batch over core's 16 MiB cap is `VALIDATION` from core even under 500 Items.
 
-List manifests (ADR 0004): `Grant::check` gives a `lists/<slug>/_list.toml`
+List manifests (ADR 0004): `Grant::check_commit` (the Writer's check; the
+plain `Grant::check` lifts nothing) gives a `lists/<slug>/_list.toml`
 whose tree-diff `ChangeKind` is `Added` the Grant level, only if no List
 with the same ULID exists in HEAD, so a Write Agent can create a List but
 cannot reuse an existing List's id under a new slug. This is a core change

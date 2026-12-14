@@ -516,10 +516,26 @@ fn pre_auth_bucket_limits_401_flood() -> TestResult {
     assert_eq!(recent[0].tool.as_deref(), Some("other"));
     assert_eq!(recent[4].count, 50);
 
-    // Ring: 10,050 more non-coalescing rows leave exactly the newest 10,000.
+    // Tool denials coalesce too, per code, Agent, and minute.
+    for _ in 0..3 {
+        agents.record(AuditEvent {
+            at,
+            agent: Some(agent),
+            tool: Some("list_lists".into()),
+            ..AuditEvent::now("FORBIDDEN_SPACE")
+        })?;
+    }
+    let rows: i64 = connection.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))?;
+    assert_eq!(rows, 6);
+    assert_eq!(agents.audit_recent(1)?[0].count, 3);
+
+    // Ring: 10,050 more rows in distinct minutes leave exactly the newest 10,000.
     let start = Instant::now();
-    for _ in 0..10_050 {
-        agents.record(AuditEvent::now("FORBIDDEN_SPACE"))?;
+    for minute in 0..10_050_i64 {
+        agents.record(AuditEvent {
+            at: at + jiff::SignedDuration::from_mins(minute + 2),
+            ..AuditEvent::now("FORBIDDEN_SPACE")
+        })?;
     }
     let elapsed = start.elapsed();
     eprintln!(
@@ -533,7 +549,7 @@ fn pre_auth_bucket_limits_401_flood() -> TestResult {
     )?;
     assert_eq!(count, agents::AUDIT_RING);
     assert_eq!(min, max - agents::AUDIT_RING + 1);
-    assert_eq!(max, 5 + 10_050);
+    assert_eq!(max, 6 + 10_050);
     assert_eq!(agents.audit_recent(500)?.len(), agents::AUDIT_RECENT_MAX);
     Ok(())
 }

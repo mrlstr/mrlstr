@@ -91,11 +91,11 @@ impl PathRule {
     }
 
     /// ADR 0004 defaults, in order: `lists/**` → Grant level, `context/**` →
-    /// Write, `_list.toml` → Propose, `_space.toml` → None.
+    /// Grant level, `_list.toml` → Propose, `_space.toml` → None.
     pub fn defaults(level: GrantLevel) -> Vec<Self> {
         vec![
             Self::new("lists/**", level.into()),
-            Self::new("context/**", RuleLevel::Write),
+            Self::new("context/**", level.into()),
             Self::new("_list.toml", RuleLevel::Propose),
             Self::new("_space.toml", RuleLevel::None),
         ]
@@ -206,14 +206,41 @@ impl Grant {
     /// Require Write on every path of a tree diff; renames check both paths.
     /// Read and Propose never authorize a direct Commit.
     ///
+    /// This is the plain rule table. A Commit uses [`Grant::check_commit`],
+    /// which adds the ADR 0004 exception for a new List manifest.
+    ///
     /// # Errors
     /// Returns [`Error::Permission`] naming the first denied path and the level
     /// found there, or [`Error::Validation`] for an invalid pattern.
     pub fn check(&self, changes: &[PathChange]) -> Result<(), Error> {
+        self.check_commit(changes, |_| Ok(false))
+    }
+
+    /// [`Grant::check`] with the ADR 0004 exception: an `Added`
+    /// `lists/<one segment>/_list.toml` that the rules place at Propose takes
+    /// the Grant level instead, when `fresh_list(path)` reports that no List
+    /// with the manifest's ULID exists in HEAD. A rule that places the path at
+    /// None or Read is never lifted, so a narrower deny still holds, and any
+    /// other change to a manifest keeps its rule level.
+    ///
+    /// # Errors
+    /// As [`Grant::check`]; errors from `fresh_list` pass through.
+    pub fn check_commit(
+        &self,
+        changes: &[PathChange],
+        mut fresh_list: impl FnMut(&str) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         let compiled = Compiled::new(&self.rules)?;
         for change in changes {
             for path in change.paths() {
-                let level = compiled.level_for(path);
+                let mut level = compiled.level_for(path);
+                if level == RuleLevel::Propose
+                    && change.kind == ChangeKind::Added
+                    && is_list_manifest(path)
+                    && fresh_list(path)?
+                {
+                    level = self.level.into();
+                }
                 if level != RuleLevel::Write {
                     return Err(Error::Permission {
                         path: path.to_owned(),
@@ -224,6 +251,15 @@ impl Grant {
         }
         Ok(())
     }
+}
+
+/// `lists/<one segment>/_list.toml` exactly.
+fn is_list_manifest(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("lists"), Some(slug), Some("_list.toml"), None) if !slug.is_empty()
+    )
 }
 
 /// How a path changed between two trees.

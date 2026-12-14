@@ -25,10 +25,12 @@
 //!
 //! # Audit Events
 //!
-//! The `audit` table is a ring of the newest 10,000 rows. Denials coded
-//! `401`, `403`, `429`, and `PAUSED` coalesce into one row per code, Agent
-//! (or unknown), and UTC minute, carrying a `count`. Security actions written
-//! by this module use these codes, never coalesced:
+//! The `audit` table is a ring of the newest 10,000 rows. Every denial
+//! (`401`, `403`, `429`, `PAUSED`, `FORBIDDEN_SPACE`, and the other tool
+//! codes) coalesces into one row per code, Agent (or unknown), and UTC
+//! minute, carrying a `count`, so a flood of denials cannot push the
+//! security actions below out of the ring. Security actions written by this
+//! module use these codes, never coalesced:
 //!
 //! | Code | Meaning |
 //! |---|---|
@@ -103,7 +105,6 @@ pub const TOOLS: [&str; 18] = [
     "context_list",
     "context_delete",
 ];
-const COALESCED: [&str; 5] = ["401", "403", "404", "429", "PAUSED"];
 const MODULE_CODES: [&str; 8] = [
     "AGENT_CREATED",
     "AGENT_REVOKED",
@@ -170,6 +171,7 @@ struct CacheEntry {
 /// is a rate-limit and connection key that is never logged.
 pub struct AgentSession {
     actor: Actor,
+    instance: Option<String>,
     token_id: String,
     grants: Vec<Grant>,
     issued: Instant,
@@ -190,6 +192,11 @@ impl AgentSession {
     /// The Agent ULID.
     pub fn agent_id(&self) -> Ulid {
         self.actor.identity().ulid()
+    }
+
+    /// The Agent's instance label, if it gave one when pairing.
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// Rate-limit and connection key; not secret, but never logged or audited.
@@ -429,7 +436,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
         // revoked Agent's token, or a revoked token of a live Agent, pass.
         connection
             .query_row(
-                "SELECT t.secret_hash, a.id, a.name
+                "SELECT t.secret_hash, a.id, a.name, a.instance
                  FROM tokens t JOIN agents a ON a.id = t.agent_id
                  WHERE t.id = ?1 AND t.revoked_at IS NULL AND a.revoked_at IS NULL",
                 [parsed.id],
@@ -438,6 +445,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
                         secret_hash: Zeroizing::new(row.get(0)?),
                         agent_id: row.get(1)?,
                         name: row.get(2)?,
+                        instance: row.get(3)?,
                     })
                 },
             )
@@ -459,6 +467,7 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
                 id: agent_id,
                 name: row.name,
             },
+            instance: row.instance,
             token_id: parsed.id.to_owned(),
             grants: grants
                 .into_iter()
@@ -513,6 +522,7 @@ struct TokenRow {
     secret_hash: Zeroizing<String>,
     agent_id: String,
     name: String,
+    instance: Option<String>,
 }
 
 fn touch_last_used(connection: &Connection, id: &str) -> Result<(), Error> {
@@ -1190,7 +1200,11 @@ fn record_in(transaction: &Transaction<'_>, event: &AuditEvent) -> Result<(), Er
         .map(|tool| if TOOLS.contains(&tool) { tool } else { "other" });
     let agent = event.agent.map(|agent| agent.to_string());
     let at = event.at.to_string();
-    let coalesced = if COALESCED.contains(&event.code.as_str()) {
+    // Every denial coalesces; only the module's own security actions above
+    // stay one row each, so a flood of denials cannot cycle them out.
+    let coalesced = if MODULE_CODES.contains(&event.code.as_str()) {
+        false
+    } else {
         let minute = event.at.strftime("%Y-%m-%dT%H:%M").to_string();
         transaction.execute(
             "UPDATE audit SET count = count + ?1 WHERE seq = (
@@ -1199,8 +1213,6 @@ fn record_in(transaction: &Transaction<'_>, event: &AuditEvent) -> Result<(), Er
                ORDER BY seq DESC LIMIT 1)",
             params![event.count, event.code, agent, minute],
         )? > 0
-    } else {
-        false
     };
     if !coalesced {
         transaction.execute(
@@ -1275,6 +1287,7 @@ mod tests {
                 id: Ulid::generate(),
                 name: "Scout".into(),
             },
+            instance: None,
             token_id: "stored-id".into(),
             grants: vec![],
             issued: Instant::now(),

@@ -1198,3 +1198,31 @@ fn discovery_lists_read_only_spaces() -> TestResult {
     assert_eq!(listed, [(ids[1], true)]);
     Ok(())
 }
+
+/// A damaged Space earlier in the Profile does not stop a later one from
+/// opening, and an unknown id still ends in `NotFound`, not the damage.
+#[test]
+fn open_skips_damaged_spaces() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut profile = profile::create(dir.path(), author())?;
+    let human = Actor::human(profile.manifest());
+    let mut ids = vec![];
+    for name in ["A", "B"] {
+        ids.push(
+            space::create(&mut profile, space_input(name), &human)?
+                .value
+                .id()
+                .ok_or("id")?,
+        );
+    }
+    std::fs::remove_dir_all(dir.path().join("a"))?;
+    assert_eq!(
+        space::open(&profile, ids[1], &human, None)?.id(),
+        Some(ids[1])
+    );
+    assert!(matches!(
+        space::open(&profile, ulid::Ulid::generate(), &human, None),
+        Err(Error::Io(_))
+    ));
+    Ok(())
+}

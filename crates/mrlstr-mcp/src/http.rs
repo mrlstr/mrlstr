@@ -189,7 +189,7 @@ pub async fn serve_http_with(
         .ok_or_else(|| Error::Validation("profile directory needs a name".into()))?
         .to_owned();
     create_private_dir(&root)?;
-    let lock = take_lock(&root)?;
+    let lock = Arc::new(take_lock(&root)?);
     let recorded = if bind.port() == 0 {
         agents.port()?
     } else {
@@ -199,11 +199,17 @@ pub async fn serve_http_with(
     let port = listener.local_addr()?.port();
     agents.set_port(port)?;
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let context = Arc::new(crate::Context {
+        profile: Arc::clone(&profile),
+        agents: Arc::clone(&agents),
+        profile_name: profile_name.clone(),
+        lock: Some(Arc::clone(&lock)),
+    });
     let shared = Arc::new(Shared::new(
-        Arc::clone(&agents),
+        context,
         port,
         limits,
-        Arc::new(lock),
+        lock,
         tokio::runtime::Handle::current(),
     ));
     // Weak, so the hook never keeps the lock alive after the server is gone.
