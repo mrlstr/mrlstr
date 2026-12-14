@@ -103,7 +103,7 @@ pub const TOOLS: [&str; 18] = [
     "context_list",
     "context_delete",
 ];
-const COALESCED: [&str; 4] = ["401", "403", "429", "PAUSED"];
+const COALESCED: [&str; 5] = ["401", "403", "404", "429", "PAUSED"];
 const MODULE_CODES: [&str; 8] = [
     "AGENT_CREATED",
     "AGENT_REVOKED",
@@ -132,10 +132,13 @@ pub struct Agents {
     cold_verification_hook: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-seams")]
     completion_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    revoke_hook: Mutex<Option<RevokeHook>>,
     lookups: AtomicU64,
     verifications: AtomicU64,
     cache_hits: AtomicU64,
 }
+
+type RevokeHook = Box<dyn Fn(Ulid) + Send + Sync>;
 
 impl fmt::Debug for Agents {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -381,6 +384,7 @@ pub fn open(profile: &Profile) -> Result<Agents, Error> {
         cold_verification_hook: None,
         #[cfg(feature = "test-seams")]
         completion_hook: None,
+        revoke_hook: Mutex::new(None),
         lookups: AtomicU64::new(0),
         verifications: AtomicU64::new(0),
         cache_hits: AtomicU64::new(0),
@@ -488,6 +492,21 @@ pub fn authenticate(agents: &Agents, presented: &str) -> Result<Arc<AgentSession
         );
     }
     Ok(session)
+}
+
+/// The cached session for a presented token, or `None` on a miss.
+///
+/// Touches neither the database nor argon2id, so a caller can tell a warm
+/// bearer from a cold one before spending pre-auth budget on it. A hit is
+/// subject to the same constant-time digest comparison, token-id binding,
+/// and ten-minute TTL as [`authenticate`].
+pub fn authenticate_cached(agents: &Agents, presented: &str) -> Option<Arc<AgentSession>> {
+    let parsed = token::parse(presented)?;
+    let digest = token::digest(presented);
+    let mut cache = agents.cache();
+    let session = agents.cached(&mut cache, &digest, parsed.id)?;
+    agents.cache_hits.fetch_add(1, Ordering::Relaxed);
+    Some(session)
 }
 
 struct TokenRow {
@@ -607,6 +626,36 @@ impl Agents {
         cache
             .entries
             .retain(|_, entry| entry.session.agent_id() != agent);
+    }
+
+    /// Run `hook` with the Agent ULID after every revoke commits, with no
+    /// store lock held, so a transport can end that Agent's sessions without
+    /// waiting for its next request. One hook at a time; the server that
+    /// serves this store sets it and clears it when it stops.
+    pub fn on_revoke(&self, hook: impl Fn(Ulid) + Send + Sync + 'static) {
+        *self
+            .revoke_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Remove the hook set by [`Self::on_revoke`].
+    pub fn clear_revoke_hook(&self) {
+        *self
+            .revoke_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn notify_revoked(&self, agent: Ulid) {
+        if let Some(hook) = self
+            .revoke_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            hook(agent);
+        }
     }
 
     /// Drop every verification cache entry, for example when the server stops.
@@ -811,6 +860,7 @@ impl Agents {
             transaction.commit()?;
             self.drop_agent(agent);
         }
+        self.notify_revoked(agent);
         Ok(())
     }
 
@@ -1214,6 +1264,7 @@ mod tests {
             cold_verification_hook: None,
             #[cfg(feature = "test-seams")]
             completion_hook: None,
+            revoke_hook: Mutex::new(None),
             lookups: AtomicU64::new(0),
             verifications: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),

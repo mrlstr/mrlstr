@@ -1,6 +1,9 @@
 //! MCP protocol scaffold. All domain handlers fail closed until M3 grants exist.
 
+pub mod http;
 pub mod registry;
+
+pub use http::{Limits, ServerHandle, serve_http, serve_http_with};
 
 use std::future::{Future, ready};
 

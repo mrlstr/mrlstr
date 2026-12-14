@@ -11,6 +11,18 @@ license = "MIT"
 [dependencies]
 mrlstr-core.workspace = true
 rmcp.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+ulid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+mrlstr-core = { workspace = true, features = ["test-seams"] }
+reqwest.workspace = true
 
 [lints]
 workspace = true

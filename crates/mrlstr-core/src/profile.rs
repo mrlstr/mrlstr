@@ -25,6 +25,18 @@ impl Profile {
         &self.paths
     }
 
+    /// Move private state under `root/<data basename>` instead of
+    /// `~/.mrlstr/<data basename>`, so tests can use a throwaway state root.
+    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
+    #[must_use]
+    pub fn with_state_root(mut self, root: &Path) -> Self {
+        if let Some(name) = self.paths.data.file_name() {
+            self.paths.state = root.join(name);
+        }
+        self
+    }
+
     /// Take the Profile-wide exclusive lock that serializes manifest changes.
     ///
     /// Blocks until every other holder, in this or another process, drops its

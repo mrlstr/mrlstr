@@ -32,6 +32,8 @@ exceptions = [
 #   sha2      Agent Token cache digests and Cursor request hashing
 #   chacha20poly1305  Cursor sealing
 #   base64    Cursor decoding (bounded input)
+#   axum      loopback HTTP listener and the layer handler in front of rmcp
+#   tower-http  sensitive Authorization header marking
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

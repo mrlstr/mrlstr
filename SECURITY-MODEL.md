@@ -299,6 +299,27 @@ sizes to compare SQL with the Rust oracle. Failed cases fail the suite and
 are shrunk for a plain regression test. Review bumps for generator bounds,
 shrinking, reproducibility, and test runtime; it never runs in production.
 
+## HTTP boundary dependency provenance
+
+axum 0.8 (Tokio project, https://github.com/tokio-rs/axum, MIT) comes from
+crates.io with Cargo.lock checksums, built with only the `http1` and `tokio`
+features. It binds the loopback listener and runs the one handler that
+applies the body cap, Host and Origin check, bearer verification, Paused
+check, and per-token budgets before rmcp sees a request. Review bumps for
+body collection limits, header parsing, graceful shutdown, and default
+feature changes.
+
+tower-http 0.7 (Tower project, https://github.com/tower-rs/tower-http, MIT)
+comes from crates.io with Cargo.lock checksums, built with only the
+`sensitive-headers` feature, which marks `Authorization` sensitive so no
+tracing layer prints it; the handler also removes the header before rmcp
+receives the request. Review bumps for the sensitive-header set and any new
+default feature.
+
+reqwest 0.13 (https://github.com/seanmonstar/reqwest, MIT OR Apache-2.0) is
+a dev-dependency only, with no default features, used as the HTTP client in
+the server tests. It never ships; review bumps for test behaviour only.
+
 ## Reporting
 
 Report vulnerabilities through the process in [SECURITY.md](SECURITY.md):
