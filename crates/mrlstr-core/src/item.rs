@@ -257,8 +257,13 @@ pub fn update(
                 reject_secret_writes(std::iter::once(&value))?;
                 item.fields.insert(key, value);
             } else {
-                if !list.manifest.fields.iter().any(|field| field.key == key) {
+                let Some(field) = list.manifest.fields.iter().find(|field| field.key == key) else {
                     return Err(Error::Validation("unknown custom Field key".into()));
+                };
+                if field.secret {
+                    return Err(Error::Validation(
+                        "secret field values cannot be written until encryption exists".into(),
+                    ));
                 }
                 item.fields.remove(&key);
             }

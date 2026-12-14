@@ -25,10 +25,12 @@
 //!
 //! # Audit Events
 //!
-//! The `audit` table is a ring of the newest 10,000 rows. Denials coded
-//! `401`, `403`, `429`, and `PAUSED` coalesce into one row per code, Agent
-//! (or unknown), and UTC minute, carrying a `count`. Security actions written
-//! by this module use these codes, never coalesced:
+//! The `audit` table is a ring of the newest 10,000 rows. Every denial
+//! (`401`, `403`, `429`, `PAUSED`, `FORBIDDEN_SPACE`, and the other tool
+//! codes) coalesces into one row per code, Agent (or unknown), and UTC
+//! minute, carrying a `count`, so a flood of denials cannot push the
+//! security actions below out of the ring. Security actions written by this
+//! module use these codes, never coalesced:
 //!
 //! | Code | Meaning |
 //! |---|---|
@@ -103,7 +105,6 @@ pub const TOOLS: [&str; 18] = [
     "context_list",
     "context_delete",
 ];
-const COALESCED: [&str; 5] = ["401", "403", "404", "429", "PAUSED"];
 const MODULE_CODES: [&str; 8] = [
     "AGENT_CREATED",
     "AGENT_REVOKED",
@@ -1199,7 +1200,11 @@ fn record_in(transaction: &Transaction<'_>, event: &AuditEvent) -> Result<(), Er
         .map(|tool| if TOOLS.contains(&tool) { tool } else { "other" });
     let agent = event.agent.map(|agent| agent.to_string());
     let at = event.at.to_string();
-    let coalesced = if COALESCED.contains(&event.code.as_str()) {
+    // Every denial coalesces; only the module's own security actions above
+    // stay one row each, so a flood of denials cannot cycle them out.
+    let coalesced = if MODULE_CODES.contains(&event.code.as_str()) {
+        false
+    } else {
         let minute = event.at.strftime("%Y-%m-%dT%H:%M").to_string();
         transaction.execute(
             "UPDATE audit SET count = count + ?1 WHERE seq = (
@@ -1208,8 +1213,6 @@ fn record_in(transaction: &Transaction<'_>, event: &AuditEvent) -> Result<(), Er
                ORDER BY seq DESC LIMIT 1)",
             params![event.count, event.code, agent, minute],
         )? > 0
-    } else {
-        false
     };
     if !coalesced {
         transaction.execute(

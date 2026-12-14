@@ -97,7 +97,7 @@ later milestone.
 | S | Another local process presents a stolen or guessed token | 384 random bits; token id selects one row; one argon2id check; a token is refused unless both its Agent and its token row are unrevoked, and revoke sets both in one transaction | M3 T2 |
 | T | Agent writes outside its Grant (other Space, `_space.toml`, `../`) | core `space::open` with the session Grant, then Writer checks implied paths and the actual tree diff | M1 shipped (core checks), M3 T6 (rule change, wiring) |
 | T | Authorization reused from an rmcp session after revoke | bearer re-authenticated on every request; no Actor or Grant in rmcp session state; each `Mcp-Session-Id` is bound to the token that created it, another token gets 404, and revoke deletes the token's sessions | M3 T5 |
-| R | Agent denies a denied action happened | 401, 403, 429, `FORBIDDEN_SPACE`, `LEVEL_TOO_LOW`, `PAUSED`, and `PAIRING_LOCKED` write Audit Events (time, Agent, tool name or `other`, code, Space), with 401/403/429/`PAUSED` coalesced per code and Agent per minute with a count; 413 is not audited; Commits carry the Actor | M3 T2, M1 shipped (Actor in Commits) |
+| R | Agent denies a denied action happened | 401, 403, 429, `FORBIDDEN_SPACE`, `LEVEL_TOO_LOW`, `PAUSED`, and `PAIRING_LOCKED` write Audit Events (time, Agent, tool name or `other`, code, Space), with every denial code coalesced per code and Agent per minute with a count, and only security actions one row each; 413 is not audited; Commits carry the Actor | M3 T2, M1 shipped (Actor in Commits) |
 | I | Enumerating ungranted Spaces or hidden paths | ungranted and nonexistent Spaces both `FORBIDDEN_SPACE`; a granted Space missing on disk is also `FORBIDDEN_SPACE`; an unreadable Item is `NOT_FOUND` like an absent one; paths named only with Read; messages come from the mapping table, never a core `Display` string, and `VALIDATION` passes a core message only when it holds no path; 401 body is only `{"code":"NOT_PAIRED"}`, no version | M3 T6, T5 |
 | I | Secret Field values reach an Agent | payloads omit Secret Fields; writes refused with the M9 hint | M3 T6 |
 | I | Token leaks through request tracing | tower-http `SetSensitiveRequestHeadersLayer` marks `Authorization` sensitive; no `TraceLayer` header logging; `IssuedToken` `Debug` prints `IssuedToken(******)`; the token id is never logged or audited | M3 T2, T5 |
@@ -210,7 +210,7 @@ ticket owns the behavior; T13 owns the matrix and the cross-OS run.
 | argon2id verifications capped at four concurrent | `argon2_concurrency_capped` | T5, T13 |
 | Owner-only files: 0600/0700 on Unix; Windows DACL has no `Everyone`, `Users`, or `Authenticated Users` ACE | `state_files_owner_only` | T2, T5, T13 |
 | Verification cache dropped on revoke, Grant change, pause, server stop, and ten-minute TTL; keyed by SHA-256, never the raw token | `verification_cache_invalidation` | T2, T13 |
-| Secret Fields omitted and writes refused | `secret_fields_omitted` | T6, T13 |
+| Secret Fields omitted and writes refused | `secret_fields_omitted`, `list_addressing_and_secret_fields_omitted` | T6, T13 |
 | Bridge stores the token only in the keychain; `MRLSTR_TOKEN` override | `bridge_token_keychain_only` | T12 |
 | Bridge maps 401/403/413/429 and mid-session connection refusal to correlated JSON-RPC errors; notifications emit nothing; success is byte for byte; refused connection flushes before exit | `bridge_maps_http_errors_to_jsonrpc` | T12 |
 | Cold argon2id path measured, not gated | `authenticate_cold_argon2` | T2, T13 |

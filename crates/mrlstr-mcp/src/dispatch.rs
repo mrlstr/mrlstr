@@ -26,18 +26,11 @@ pub const BATCH_MAX: usize = 500;
 
 /// Tools that need no session.
 pub const PAIRING_TOOLS: [&str; 2] = ["pair_request", "pair_complete"];
-/// Tools that publish Commits; a Propose Grant is refused before core runs.
-pub const WRITE_TOOLS: [&str; 6] = [
-    "add_items",
-    "update_items",
-    "delete_items",
-    "create_list",
-    "context_set",
-    "context_delete",
-];
 
-/// What the handlers share: the Profile, the Agent store, and the profile
-/// directory name `pair_complete` and `whoami` return.
+/// What the handlers share: the Profile, the Agent store, the profile
+/// directory name `pair_complete` and `whoami` return, and the instance
+/// lock, so a blocking tool body still running after the server stops keeps
+/// a second server from starting under it.
 #[derive(Debug)]
 pub struct Context {
     /// The Profile every Space is opened through.
@@ -46,6 +39,8 @@ pub struct Context {
     pub agents: Arc<Agents>,
     /// The Profile directory name; never a path.
     pub profile_name: String,
+    /// `mcp.lock`; `None` only for a server that took no lock (stdio).
+    pub lock: Option<Arc<std::fs::File>>,
 }
 
 /// The outcome of a tool call: a JSON payload or a mapped error.
@@ -79,10 +74,11 @@ impl Context {
             return Err(ToolError::new("NOT_PAIRED", "not paired"));
         };
         // Paused and revoked are rechecked right before any core call.
-        self.agents
+        let result = self
+            .agents
             .ensure_live(session)
-            .map_err(|error| map(&error, Access::Read, None))?;
-        let result = self.dispatch(tool, session, args);
+            .map_err(|error| map(&error, Access::Read, None))
+            .and_then(|()| self.dispatch(tool, session, args));
         if let Err(error) = &result {
             let event = AuditEvent {
                 agent: Some(session.agent_id()),
@@ -96,9 +92,6 @@ impl Context {
     }
 
     fn dispatch(&self, tool: &str, session: &AgentSession, args: &JsonObject) -> ToolResult {
-        if WRITE_TOOLS.contains(&tool) {
-            self.refuse_propose(session, args)?;
-        }
         match tool {
             "whoami" => Ok(self.whoami(session)),
             "get_onboarding" => Err(not_yet()),
@@ -119,28 +112,28 @@ impl Context {
                 Err(not_yet())
             }
             "add_items" => {
-                let (_, list) = self.locate(session, required(args, "list")?)?;
+                let (_, list) = self.locate_writable(session, required(args, "list")?)?;
                 for entry in batch(args, "items")? {
                     secret_guard(&list, entry)?;
                 }
                 Err(not_yet())
             }
             "update_items" => {
-                let (_, list) = self.locate(session, required(args, "list")?)?;
+                let (_, list) = self.locate_writable(session, required(args, "list")?)?;
                 for entry in batch(args, "patches")? {
                     secret_guard(&list, entry)?;
                 }
                 Err(not_yet())
             }
             "delete_items" => {
-                self.locate(session, required(args, "list")?)?;
+                self.locate_writable(session, required(args, "list")?)?;
                 for id in batch(args, "ids")? {
                     parse_ulid(id.as_str().unwrap_or_default())?;
                 }
                 Err(not_yet())
             }
             "create_list" => {
-                self.reach(session, required(args, "space")?)?;
+                self.reach_writable(session, required(args, "space")?)?;
                 required_str(args, "name")?;
                 required_str(args, "kind")?;
                 Err(not_yet())
@@ -149,33 +142,43 @@ impl Context {
                 self.reach(session, required(args, "space")?)?;
                 Err(not_yet())
             }
-            "context_get" | "context_set" | "context_delete" => {
+            "context_get" => {
                 self.reach(session, required(args, "space")?)?;
-                required_str(args, "key")?;
+                context_key(required_str(args, "key")?)?;
+                Err(not_yet())
+            }
+            "context_set" | "context_delete" => {
+                self.reach_writable(session, required(args, "space")?)?;
+                context_key(required_str(args, "key")?)?;
                 Err(not_yet())
             }
             _ => Err(ToolError::internal()),
         }
     }
-    /// A write tool under a Propose Grant is `LEVEL_TOO_LOW` before core
-    /// runs; the Space is resolved the same way the tool would, so an
-    /// ungranted Space is still `FORBIDDEN_SPACE` first. Tools that take a
-    /// List resolve the Space through the List path's first segment or the
-    /// Grant that holds the List id.
-    fn refuse_propose(&self, session: &AgentSession, args: &JsonObject) -> Result<(), ToolError> {
-        let grant = if let Some(space) = args.get("space") {
-            self.reach(session, space)?.grant.level()
-        } else if let Some(list) = args.get("list") {
-            self.locate(session, list)?.0.grant.level()
-        } else {
-            return Ok(());
-        };
-        if grant == GrantLevel::Propose {
-            return Err(ToolError::propose_only());
-        }
-        Ok(())
+
+    /// [`Self::reach`] for a write tool: the Grant must be Write before core
+    /// runs. The Space resolves first, so an ungranted Space is still
+    /// `FORBIDDEN_SPACE`; a Propose Grant gets the M4 hint.
+    fn reach_writable<'a>(
+        &self,
+        session: &'a AgentSession,
+        space: &Value,
+    ) -> Result<Reach<'a>, ToolError> {
+        let reach = self.reach(session, space)?;
+        refuse_below_write(reach.grant.level())?;
+        Ok(reach)
     }
 
+    /// [`Self::locate`] for a write tool; see [`Self::reach_writable`].
+    fn locate_writable<'a>(
+        &self,
+        session: &'a AgentSession,
+        list: &Value,
+    ) -> Result<(Reach<'a>, List), ToolError> {
+        let located = self.locate(session, list)?;
+        refuse_below_write(located.0.grant.level())?;
+        Ok(located)
+    }
     fn pairing(&self, tool: &str, args: &JsonObject) -> ToolResult {
         match tool {
             "pair_request" => {
@@ -286,35 +289,21 @@ impl Context {
         if rest.is_some() {
             return Err(ToolError::validation("space must be an id, slug, or name"));
         }
-        let summaries = space::list(&self.profile, session.actor(), session.grants())
-            .map_err(|error| map(&error, Access::Read, None))?;
         let summary = pick(
-            summaries,
+            self.granted_spaces(session)?,
             space_part,
             |summary| summary.id,
             |summary| &summary.slug,
             |summary| &summary.name,
         )?
         .ok_or_else(ToolError::forbidden_space)?;
-        let grant = session
-            .grant_for(summary.id)
-            .ok_or_else(ToolError::forbidden_space)?;
-        let opened = space::open(&self.profile, summary.id, session.actor(), Some(grant)).map_err(
-            |error| match error {
-                Error::NotFound | Error::Permission { .. } => ToolError::forbidden_space(),
-                other => map(&other, Access::Read, Some(grant)),
-            },
-        )?;
-        Ok(Reach {
-            space: opened,
-            grant,
-            summary,
-        })
+        self.open_granted(session, summary)
     }
 
     /// Resolve a `list` argument: a List ULID searched across granted
     /// Spaces, or `Space/List` by slug or name. The List must be readable
-    /// under the Grant; otherwise it is `NOT_FOUND`.
+    /// under the Grant; otherwise it is `NOT_FOUND`. A ULID found in two
+    /// granted Spaces is ambiguous rather than silently the first.
     pub fn locate<'a>(
         &self,
         session: &'a AgentSession,
@@ -324,17 +313,25 @@ impl Context {
             .as_str()
             .ok_or_else(|| ToolError::validation("list must be a string"))?;
         if let Ok(id) = Ulid::from_string(text) {
-            for grant in session.grants() {
-                let Ok(reach) = self.reach(session, &json!(grant.space_id().to_string())) else {
+            let summaries = self.granted_spaces(session)?;
+            let mut found = None;
+            for summary in summaries {
+                let Ok(reach) = self.open_granted(session, summary) else {
+                    // A granted Space that cannot be opened holds no List
+                    // the Agent can reach; the Space tools report it.
                     continue;
                 };
                 match list::get(&reach.space, id, session.actor(), reach.grant) {
-                    Ok(found) => return Ok((reach, found)),
+                    Ok(list) if found.is_some() => {
+                        drop(list);
+                        return Err(ToolError::validation("ambiguous; use Space/List"));
+                    }
+                    Ok(list) => found = Some((reach, list)),
                     Err(Error::NotFound | Error::Permission { .. }) => {}
                     Err(error) => return Err(map(&error, Access::Read, Some(reach.grant))),
                 }
             }
-            return Err(ToolError::not_found());
+            return found.ok_or_else(ToolError::not_found);
         }
         let (space_part, list_part) = split_path(text);
         let Some(list_part) = list_part else {
@@ -353,6 +350,53 @@ impl Context {
         .ok_or_else(ToolError::not_found)?;
         Ok((reach, found))
     }
+
+    /// The Spaces the session's Grants reach, from one Profile scan.
+    fn granted_spaces(&self, session: &AgentSession) -> Result<Vec<SpaceSummary>, ToolError> {
+        space::list(&self.profile, session.actor(), session.grants())
+            .map_err(|error| map(&error, Access::Read, None))
+    }
+
+    /// Open one granted Space with its Grant; see [`Self::reach`] for how
+    /// failures are reported.
+    fn open_granted<'a>(
+        &self,
+        session: &'a AgentSession,
+        summary: SpaceSummary,
+    ) -> Result<Reach<'a>, ToolError> {
+        let grant = session
+            .grant_for(summary.id)
+            .ok_or_else(ToolError::forbidden_space)?;
+        let opened = space::open(&self.profile, summary.id, session.actor(), Some(grant)).map_err(
+            |error| match error {
+                Error::NotFound | Error::Permission { .. } => ToolError::forbidden_space(),
+                other => map(&other, Access::Read, Some(grant)),
+            },
+        )?;
+        Ok(Reach {
+            space: opened,
+            grant,
+            summary,
+        })
+    }
+}
+
+/// A write under a Grant below Write is `LEVEL_TOO_LOW` before core runs;
+/// Propose gets the M4 hint.
+fn refuse_below_write(level: GrantLevel) -> Result<(), ToolError> {
+    match level {
+        GrantLevel::Write => Ok(()),
+        GrantLevel::Propose => Err(ToolError::propose_only()),
+        GrantLevel::Read => Err(ToolError::new("LEVEL_TOO_LOW", "this Grant cannot write")),
+    }
+}
+
+/// A Context key argument, validated with core's grammar so a path never
+/// travels further than the argument parser.
+fn context_key(key: &str) -> Result<(), ToolError> {
+    mrlstr_core::ContextKey::parse(key)
+        .map(|_| ())
+        .map_err(|_| ToolError::validation("key must be lowercase words joined by hyphens"))
 }
 
 /// Exact ULID, then exact slug, then exact name; two name matches are

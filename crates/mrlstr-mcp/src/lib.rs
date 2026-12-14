@@ -114,8 +114,13 @@ impl ServerHandler for Server {
             let name = request.name.to_string();
             let arguments = request.arguments.unwrap_or_default();
             // Core reads and writes block; keep them off the runtime threads.
+            // The job owns a clone of mcp.lock: cancelling this future does
+            // not stop a running job, and the lock must outlive it.
+            let lock = dispatcher.lock.clone();
             let result = tokio::task::spawn_blocking(move || {
-                dispatcher.call(&name, session.as_deref(), &arguments)
+                let result = dispatcher.call(&name, session.as_deref(), &arguments);
+                drop(lock);
+                result
             })
             .await
             .map_err(|_| ErrorData::internal_error(error::INTERNAL_MESSAGE, None))?;

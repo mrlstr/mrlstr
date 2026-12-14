@@ -343,6 +343,22 @@ fn write_grant_cannot_modify_list_manifest() -> TestResult {
     );
     assert_untouched(&fixture, &head, 3)?;
 
+    // Deleted stays Propose.
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &grant,
+            &request(
+                Op::DeleteList,
+                vec![FileChange::Delete {
+                    path: "lists/archive/_list.toml".into(),
+                }],
+            ),
+        ),
+        "lists/archive/_list.toml",
+        RuleLevel::Propose,
+    );
+    assert_untouched(&fixture, &head, 3)?;
     fixture.assert_clean()
 }
 
@@ -369,6 +385,45 @@ fn write_grant_cannot_add_duplicate_list_ulid() -> TestResult {
             ),
         ),
         "lists/reading-2/_list.toml",
+        RuleLevel::Propose,
+    );
+    assert_untouched(&fixture, &head, 3)?;
+
+    // Two fresh manifests with one ULID in the same Commit: the second is
+    // refused, so one Commit cannot publish a Space that no longer opens.
+    let twin = fresh.replace(ARCHIVE_ID, "01ARZ3NDEKTSV4RRFFQ69G5FB2");
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &grant,
+            &request(
+                Op::CreateList,
+                vec![
+                    write("lists/twin-a/_list.toml", twin.clone()),
+                    write("lists/twin-b/_list.toml", twin.replace("Archive", "Twin")),
+                ],
+            ),
+        ),
+        "lists/twin-b/_list.toml",
+        RuleLevel::Propose,
+    );
+    assert_untouched(&fixture, &head, 3)?;
+
+    // A manifest that only carries an id, without the rest of a supported
+    // List manifest, is not fresh either.
+    denied(
+        fixture.writer().commit(
+            &agent(),
+            &grant,
+            &request(
+                Op::CreateList,
+                vec![write(
+                    "lists/bare/_list.toml",
+                    "id = \"01ARZ3NDEKTSV4RRFFQ69G5FB3\"\n",
+                )],
+            ),
+        ),
+        "lists/bare/_list.toml",
         RuleLevel::Propose,
     );
     assert_untouched(&fixture, &head, 3)?;

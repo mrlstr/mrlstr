@@ -135,7 +135,9 @@ pub fn create(
 /// Returns [`Error::Permission`] with an empty path and level `none` for an
 /// Agent without a matching Grant, [`Error::NotFound`] if no registered Space
 /// has `id`, and [`Error::Validation`], [`Error::Format`], repository, or
-/// filesystem errors for invalid Profile paths or Space repositories.
+/// filesystem errors for invalid Profile paths. Other Spaces that fail to
+/// open are skipped; their first error is returned only when `id` is found
+/// nowhere, so one damaged Space never hides a healthy one.
 pub fn open(
     profile: &crate::profile::Profile,
     id: ulid::Ulid,
@@ -144,13 +146,22 @@ pub fn open(
 ) -> Result<Space, Error> {
     require_grant(id, actor, grant)?;
     profile.manifest().validate_paths(&profile.paths().data)?;
+    let mut failure = None;
     for reference in &profile.manifest().spaces {
-        let space = Space::open(&profile.paths().data.join(&reference.path))?;
+        // A damaged Space elsewhere in the Profile must not hide this one,
+        // nor tell an Agent that an ungranted Space is damaged.
+        let space = match Space::open(&profile.paths().data.join(&reference.path)) {
+            Ok(space) => space,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
+        };
         if identity(space.state()) == Some(id) {
             return Ok(space);
         }
     }
-    Err(Error::NotFound)
+    Err(failure.unwrap_or(Error::NotFound))
 }
 
 /// Discover the Profile Spaces the Actor may open.

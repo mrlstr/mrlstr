@@ -59,6 +59,7 @@ struct World {
     agent_id: Ulid,
     list_id: Ulid,
     item_id: Ulid,
+    other_list_id: Ulid,
 }
 
 impl World {
@@ -67,6 +68,7 @@ impl World {
         let human = setup.human();
         let granted = setup.spaces[0];
         let (list_id, item_id) = seed(&setup, granted, &human)?;
+        let (other_list_id, _) = seed_named(&setup, setup.spaces[1], &human, "Other")?;
         let agents = setup.agents()?;
         let issued = agents.create(
             AgentInput {
@@ -89,6 +91,7 @@ impl World {
             agent_id: issued.agent_id,
             list_id,
             item_id,
+            other_list_id,
         })
     }
 
@@ -109,12 +112,21 @@ impl World {
 
 /// A List "Reading" with one Secret Field and one Item in `space`.
 fn seed(setup: &Setup, space_id: Ulid, human: &Actor) -> TestResult<(Ulid, Ulid)> {
+    seed_named(setup, space_id, human, "Reading")
+}
+
+fn seed_named(
+    setup: &Setup,
+    space_id: Ulid,
+    human: &Actor,
+    name: &str,
+) -> TestResult<(Ulid, Ulid)> {
     let opened = space::open(&setup.profile, space_id, human, None)?;
     let grant = mrlstr_core::Grant::implicit_human(space_id, human.identity())?;
     let created = list::create(
         &opened,
         ListInput {
-            name: "Reading".into(),
+            name: name.into(),
             kind: Kind::Checklist,
             completable: true,
             fields: vec![
@@ -483,7 +495,29 @@ async fn validation_messages_carry_no_paths() -> TestResult {
             "add_items",
             json!({"list": world.list_id.to_string(), "items": "nope"}),
         ),
+        (
+            "get_item",
+            json!({"list": "Space 0/Reading", "id": "lists/x"}),
+        ),
+        ("list_lists", json!({"space": "Space 0"})),
     ];
+    // The last probe reaches a core Validation: a hand-made List directory
+    // whose manifest names a path-bearing problem.
+    let listed = space::list(&world.setup.profile, &world.setup.human(), &[])?;
+    let granted = listed
+        .iter()
+        .find(|summary| summary.id == world.granted())
+        .ok_or("granted")?;
+    let bad = world
+        .setup
+        .profile
+        .paths()
+        .data
+        .join(&granted.slug)
+        .join("lists")
+        .join("Bad Slug");
+    std::fs::create_dir_all(&bad)?;
+    std::fs::write(bad.join("_list.toml"), "format = 1\n")?;
     for (tool, args) in probes {
         let (content, is_error) = call(&mcp, tool, args.clone()).await?;
         assert!(is_error, "{tool} {args}");
@@ -492,7 +526,8 @@ async fn validation_messages_carry_no_paths() -> TestResult {
             !text.contains("_space.toml")
                 && !text.contains("..")
                 && !text.contains('\\')
-                && !text.contains("lists/"),
+                && !text.contains("lists/")
+                && !text.contains("Bad Slug"),
             "{tool} {args}: {text}"
         );
         let code = content["code"].as_str().unwrap_or_default();
@@ -517,4 +552,157 @@ async fn unknown_tool_is_a_protocol_error() -> TestResult {
     assert_eq!(body["error"]["code"], -32602);
     world.handle.stop().await?;
     Ok(())
+}
+
+/// A Read Grant on a write tool is `LEVEL_TOO_LOW` before core, without the
+/// M4 hint; `FORBIDDEN_SPACE` still wins for an ungranted Space.
+#[tokio::test]
+async fn read_grant_writes_are_level_too_low() -> TestResult {
+    let world = World::new(GrantLevel::Read).await?;
+    let mcp = world.client().await?;
+    for (tool, args) in [
+        (
+            "add_items",
+            json!({"list": world.list_id.to_string(), "items": [{"title": "x"}]}),
+        ),
+        (
+            "delete_items",
+            json!({"list": "Space 0/Reading", "ids": [world.item_id.to_string()]}),
+        ),
+        (
+            "create_list",
+            json!({"space": "Space 0", "name": "New", "kind": "table"}),
+        ),
+        (
+            "context_set",
+            json!({"space": "Space 0", "key": "notes", "value": "x"}),
+        ),
+    ] {
+        let content = expect_code(&mcp, tool, args, "LEVEL_TOO_LOW").await?;
+        assert!(content.get("hint").is_none(), "{tool}: {content}");
+    }
+    // A stray `space` key never stands in for the List's own Space.
+    expect_code(
+        &mcp,
+        "add_items",
+        json!({"space": "Space 0", "list": "Space 1/Other", "items": [{"title": "x"}]}),
+        "FORBIDDEN_SPACE",
+    )
+    .await?;
+    world.handle.stop().await?;
+    Ok(())
+}
+
+/// A List ULID that exists only in an ungranted Space is `NOT_FOUND`, byte
+/// for byte the same as a random ULID; a granted Space missing on disk is
+/// `FORBIDDEN_SPACE`, byte for byte the same as an ungranted one.
+#[tokio::test]
+async fn disclosure_across_missing_and_ungranted_spaces() -> TestResult {
+    let world = World::new(GrantLevel::Write).await?;
+    let mcp = world.client().await?;
+    let foreign = expect_code(
+        &mcp,
+        "get_list",
+        json!({"list": world.other_list_id.to_string()}),
+        "NOT_FOUND",
+    )
+    .await?;
+    let random = expect_code(
+        &mcp,
+        "get_list",
+        json!({"list": Ulid::generate().to_string()}),
+        "NOT_FOUND",
+    )
+    .await?;
+    assert_eq!(foreign.to_string(), random.to_string());
+    let ungranted = expect_code(
+        &mcp,
+        "list_lists",
+        json!({"space": world.other().to_string()}),
+        "FORBIDDEN_SPACE",
+    )
+    .await?;
+    // The granted Space disappears from disk.
+    let listed = space::list(&world.setup.profile, &world.setup.human(), &[])?;
+    let granted = listed
+        .iter()
+        .find(|summary| summary.id == world.granted())
+        .ok_or("granted")?;
+    std::fs::remove_dir_all(world.setup.profile.paths().data.join(&granted.slug))?;
+    let missing = expect_code(
+        &mcp,
+        "list_lists",
+        json!({"space": world.granted().to_string()}),
+        "FORBIDDEN_SPACE",
+    )
+    .await?;
+    assert_eq!(missing.to_string(), ungranted.to_string());
+    let missing = expect_code(
+        &mcp,
+        "get_list",
+        json!({"list": world.list_id.to_string()}),
+        "NOT_FOUND",
+    )
+    .await?;
+    assert_eq!(missing.to_string(), random.to_string());
+    world.handle.stop().await?;
+    Ok(())
+}
+
+/// `item_json` omits a Secret Field by key and any envelope value.
+#[test]
+fn secret_fields_omitted() {
+    use mrlstr_core::{Field, FieldType, FieldValue, Item, Kind, List, ListManifest};
+    let list = List {
+        manifest: ListManifest {
+            format: 1,
+            id: Ulid::generate(),
+            name: "Reading".into(),
+            kind: Kind::Table,
+            completable: false,
+            fields: vec![
+                Field {
+                    key: "pages".into(),
+                    name: "Pages".into(),
+                    field_type: FieldType::Number,
+                    options: None,
+                    sort: None,
+                    secret: false,
+                },
+                Field {
+                    key: "pin".into(),
+                    name: "Pin".into(),
+                    field_type: FieldType::Text,
+                    options: None,
+                    sort: None,
+                    secret: true,
+                },
+            ],
+            views: vec![],
+            commit: None,
+        },
+        slug: "reading".into(),
+    };
+    let item = Item {
+        id: Ulid::generate(),
+        title: "Dune".into(),
+        done: None,
+        sort: "a".into(),
+        created: "2026-01-01T00:00:00Z".into(),
+        parent: None,
+        fields: [
+            ("pages".to_owned(), FieldValue::Number(412.into())),
+            ("pin".to_owned(), FieldValue::Text("1234".into())),
+            (
+                "stray".to_owned(),
+                FieldValue::SecretEnvelope("age:cipher".into()),
+            ),
+        ]
+        .into(),
+        body: String::new(),
+    };
+    let shaped = mrlstr_mcp::dispatch::item_json(&item, &list);
+    assert_eq!(shaped["fields"], json!({"pages": 412}));
+    assert!(!shaped.to_string().contains("1234"));
+    assert!(!shaped.to_string().contains("cipher"));
 }

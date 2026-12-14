@@ -39,7 +39,10 @@ use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use super::BODY_CAP;
-use crate::Server;
+use crate::{
+    Server,
+    error::{PAUSED_HINT, PAUSED_MESSAGE},
+};
 
 /// Mutating tool calls per token id per second.
 pub(crate) const MUTATING_PER_SECOND: u32 = 20;
@@ -80,8 +83,6 @@ const MUTATING_TOOLS: [&str; 6] = [
     "context_delete",
 ];
 const PAUSED_METHODS: [&str; 3] = ["tools/call", "resources/read", "prompts/get"];
-const PAUSED_MESSAGE: &str = "Mr. Lister has paused all Agents";
-const PAUSED_HINT: &str = "ask the user to resume Agents in Mr. Lister";
 
 /// Timing knobs for the pre-auth path; production uses the defaults.
 #[derive(Debug, Clone, Copy)]
