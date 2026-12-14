@@ -191,6 +191,7 @@ pub fn add_with_clock(
         };
         let bytes = item.to_markdown(&list.manifest)?;
         let item = ItemDocument::parse(&bytes, &list.manifest)?;
+        item.check_choices(&list.manifest)?;
         previous_key = Some(item.sort.clone());
         changes.push(crud::write(list.item_path(item.id), bytes));
         items.push(item);
@@ -270,6 +271,7 @@ pub fn update(
         }
         let bytes = item.to_markdown(&list.manifest)?;
         let item = ItemDocument::parse(&bytes, &list.manifest)?;
+        item.check_choices(&list.manifest)?;
         if bytes != crud::read(space.root(), &list.item_path(item.id))? {
             changes.push(crud::write(list.item_path(item.id), bytes));
         }

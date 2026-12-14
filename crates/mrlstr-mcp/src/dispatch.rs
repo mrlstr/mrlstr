@@ -19,7 +19,10 @@ use rmcp::model::JsonObject;
 use serde_json::{Map, Value, json};
 use ulid::Ulid;
 
-use crate::error::{Access, ToolError, map};
+use crate::{
+    error::{Access, ToolError, map},
+    tools,
+};
 
 /// Largest `items`, `patches`, or `ids` batch one call may carry.
 pub const BATCH_MAX: usize = 500;
@@ -94,7 +97,7 @@ impl Context {
     fn dispatch(&self, tool: &str, session: &AgentSession, args: &JsonObject) -> ToolResult {
         match tool {
             "whoami" => Ok(self.whoami(session)),
-            "get_onboarding" => Err(not_yet()),
+            "get_onboarding" => Ok(tools::get_onboarding()),
             "list_spaces" => self.list_spaces(session),
             "list_lists" => {
                 let reach = self.reach(session, required(args, "space")?)?;
@@ -102,58 +105,76 @@ impl Context {
                     .map_err(|error| map(&error, Access::Read, Some(reach.grant)))?;
                 Ok(json!({ "lists": lists.iter().map(list_json).collect::<Vec<_>>() }))
             }
-            "get_list" | "query_items" => {
-                self.locate(session, required(args, "list")?)?;
-                Err(not_yet())
+            "get_list" => {
+                let (reach, list) = self.locate(session, required(args, "list")?)?;
+                tools::get_list(session, &reach, &list)
+            }
+            "query_items" => {
+                let (reach, list) = self.locate(session, required(args, "list")?)?;
+                tools::query_items(session, &reach, &list, args)
             }
             "get_item" => {
-                self.locate(session, required(args, "list")?)?;
-                parse_ulid(required_str(args, "id")?)?;
-                Err(not_yet())
+                let (reach, list) = self.locate(session, required(args, "list")?)?;
+                let id = parse_ulid(required_str(args, "id")?)?;
+                tools::get_item(session, &reach, &list, id)
             }
             "add_items" => {
-                let (_, list) = self.locate_writable(session, required(args, "list")?)?;
-                for entry in batch(args, "items")? {
-                    secret_guard(&list, entry)?;
-                }
-                Err(not_yet())
+                let (reach, list) = self.locate_writable(session, required(args, "list")?)?;
+                tools::add_items(session, &reach, &list, args)
             }
             "update_items" => {
-                let (_, list) = self.locate_writable(session, required(args, "list")?)?;
-                for entry in batch(args, "patches")? {
-                    secret_guard(&list, entry)?;
-                }
-                Err(not_yet())
+                let (reach, list) = self.locate_writable(session, required(args, "list")?)?;
+                tools::update_items(session, &reach, &list, args)
             }
             "delete_items" => {
-                self.locate_writable(session, required(args, "list")?)?;
-                for id in batch(args, "ids")? {
-                    parse_ulid(id.as_str().unwrap_or_default())?;
-                }
-                Err(not_yet())
+                let (reach, list) = self.locate_writable(session, required(args, "list")?)?;
+                tools::delete_items(session, &reach, &list, args)
             }
             "create_list" => {
-                self.reach_writable(session, required(args, "space")?)?;
+                let reach = self.reach_writable(session, required(args, "space")?)?;
                 required_str(args, "name")?;
                 required_str(args, "kind")?;
-                Err(not_yet())
+                tools::create_list(session, &reach, args)
             }
-            "get_digest" | "context_list" => {
-                self.reach(session, required(args, "space")?)?;
-                Err(not_yet())
+            "get_digest" => {
+                let reach = self.reach(session, required(args, "space")?)?;
+                tools::get_digest(session, &reach, args)
+            }
+            "context_list" => {
+                let reach = self.reach(session, required(args, "space")?)?;
+                tools::context_list(session, &reach)
             }
             "context_get" => {
-                self.reach(session, required(args, "space")?)?;
-                context_key(required_str(args, "key")?)?;
-                Err(not_yet())
+                let reach = self.reach(session, required(args, "space")?)?;
+                let key = required_str(args, "key")?;
+                context_key(key)?;
+                tools::context_get(session, &reach, key)
             }
-            "context_set" | "context_delete" => {
-                self.reach_writable(session, required(args, "space")?)?;
+            "context_set" => {
+                let reach = self.reach_writable(session, required(args, "space")?)?;
                 context_key(required_str(args, "key")?)?;
-                Err(not_yet())
+                tools::context_set(session, &reach, args)
+            }
+            "context_delete" => {
+                let reach = self.reach_writable(session, required(args, "space")?)?;
+                let key = required_str(args, "key")?;
+                context_key(key)?;
+                tools::context_delete(session, &reach, key)
             }
             _ => Err(ToolError::internal()),
         }
+    }
+
+    /// Resolve a `mrlstr://` resource URI through the same addressing and
+    /// Grant checks as the tools; unknown URIs are `NOT_FOUND`.
+    pub fn read_resource(&self, session: Option<&AgentSession>, uri: &str) -> ToolResult {
+        let Some(session) = session else {
+            return Err(ToolError::new("NOT_PAIRED", "not paired"));
+        };
+        self.agents
+            .ensure_live(session)
+            .map_err(|error| map(&error, Access::Read, None))?;
+        tools::resource(self, session, uri)
     }
 
     /// [`Self::reach`] for a write tool: the Grant must be Write before core
@@ -255,7 +276,7 @@ impl Context {
             .collect()
     }
 
-    fn list_spaces(&self, session: &AgentSession) -> ToolResult {
+    pub(crate) fn list_spaces(&self, session: &AgentSession) -> ToolResult {
         let spaces = space::list(&self.profile, session.actor(), session.grants())
             .map_err(|error| map(&error, Access::Read, None))?;
         let spaces: Vec<Value> = spaces
@@ -482,26 +503,9 @@ pub fn batch<'a>(args: &'a JsonObject, key: &str) -> Result<&'a [Value], ToolErr
     Ok(entries)
 }
 
-/// The placeholder for a tool whose body lands with the read, write, and
-/// context tickets; the addressing and pre-checks above it already ran.
-fn not_yet() -> ToolError {
-    ToolError::internal().hint("this tool arrives with the next Mr. Lister build")
-}
-
 /// A ULID argument; anything else is `VALIDATION` without echoing it.
 pub fn parse_ulid(text: &str) -> Result<Ulid, ToolError> {
     Ulid::from_string(text).map_err(|_| ToolError::validation("id must be a ULID"))
-}
-
-/// Apply [`refuse_secret_writes`] to one `items` or `patches` entry.
-fn secret_guard(list: &List, entry: &Value) -> Result<(), ToolError> {
-    let Some(object) = entry.as_object() else {
-        return Err(ToolError::validation("each entry must be an object"));
-    };
-    if let Some(fields) = object.get("fields").and_then(Value::as_object) {
-        refuse_secret_writes(list, fields)?;
-    }
-    Ok(())
 }
 
 /// Whether a path may be named to this Agent.

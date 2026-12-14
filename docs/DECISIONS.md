@@ -2,6 +2,14 @@
 
 Design questions settled in conversation. Each entry says what was decided and why; ADRs under docs/adr/ hold the hard-to-reverse ones.
 
+## 2026-12-14: #52, #53, #54 tool bodies, #42 Views and choices
+
+- `query_items` in M3 pages `item::all` ordered by sort key then ULID, as the m3-mcp contract says; the index-backed `query::items` stays the desktop path until filters reach MCP. Its cursor is base64 of `list\nsort\nid` and names the List, so a cursor replayed against another List is `VALIDATION` instead of a silent wrong page. Any `filter` or `sort` argument is `VALIDATION` with the hint "filters arrive in M2".
+- Views live in the manifest as raw `[[views]]` tables; `view::entries` types them on read and reports anything this build cannot type or validate as `ViewEntry::Invalid { name, raw, reason }`, which rewrites keep verbatim. `layout` is optional in the file and defaults to the List's Kind on read, so hand-written `[[views]]` with only a `name` stay valid.
+- Stored Views are validated with `query::validate_view`, the compiler's rules without the index: a select `eq` or `in` against a value outside `choices` is rejected for a stored View even though a live query tolerates values readable Items already hold, because the manifest has no snapshot to consult.
+- `options.choices` is checked on Item writes (`ItemDocument::check_choices`, after reparse) and on manifest writes (shape, and only on select or multiselect), never on reads, so a hand edit of the choice list cannot make a Space unreadable.
+- `get_digest` budgets `changed` at 4 bytes per token (default 32 KiB with no `max_tokens`); it walks up to 200 Commits per call and sets `cursor` to the next Commit OID when the budget or the page cut it short before `since`.
+- Resources `mrlstr://spaces`, `space/{id}/lists`, `list/{id}/schema`, `space/{id}/context`, `space/{id}/digest` go through `Context::read_resource`, so they pay the same `ensure_live`, addressing, and Grant checks as the tools. An unknown or ungranted URI is MCP `resource_not_found`; the prompt `mrlstr:onboarding` and `get_onboarding` share one constant.
 ## 2026-12-14: #51 dispatch boundary and ADR 0004 amendments in code
 
 - `PathRule::defaults` now gives `context/**` the Grant level (ADR 0004 as amended 2026-12-12). The M1 line below that records "`context/**` → Write even for a Read Agent" is superseded: a Read Agent reads Context Entries and cannot set or delete them. Core's `context::set` and `context::delete` already ran `grant.check` on the entry path, so the rule change alone closes the write.

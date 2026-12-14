@@ -4,7 +4,7 @@
 //! below keeps the two lists in step.
 
 use mrlstr_core::GrantLevel;
-use rmcp::model::{JsonObject, Resource, Tool};
+use rmcp::model::{JsonObject, Prompt, Resource, ResourceTemplate, Tool};
 use serde_json::{Value, json};
 
 /// Registry entry recording the minimum Grant a tool needs.
@@ -326,9 +326,55 @@ fn item_schema(name: &str) -> Option<Value> {
     Some(schema)
 }
 
-/// The M3 resource list; resources arrive with the read tools.
+/// The `mrlstr:onboarding` prompt name.
+pub const ONBOARDING_PROMPT: &str = "mrlstr:onboarding";
+
+/// The one fixed resource; the rest are templates.
 pub fn resources() -> Vec<Resource> {
-    Vec::new()
+    let mut spaces = Resource::new("mrlstr://spaces", "spaces");
+    spaces.description = Some("Spaces this Agent may reach".into());
+    spaces.mime_type = Some("application/json".into());
+    vec![spaces]
+}
+
+/// Resource templates over Spaces and Lists; each reads as the matching
+/// tool's payload under the same Grant.
+pub fn resource_templates() -> Vec<ResourceTemplate> {
+    [
+        (
+            "mrlstr://space/{id}/lists",
+            "lists",
+            "Lists in a Space with their Fields",
+        ),
+        ("mrlstr://list/{id}/schema", "schema", "One List's Fields"),
+        (
+            "mrlstr://space/{id}/context",
+            "context",
+            "Context Entries in a Space",
+        ),
+        (
+            "mrlstr://space/{id}/digest",
+            "digest",
+            "What changed in a Space",
+        ),
+    ]
+    .into_iter()
+    .map(|(uri, name, description)| {
+        let mut template = ResourceTemplate::new(uri, name);
+        template.description = Some(description.into());
+        template.mime_type = Some("application/json".into());
+        template
+    })
+    .collect()
+}
+
+/// The prompt list: `mrlstr:onboarding` only.
+pub fn prompts() -> Vec<Prompt> {
+    vec![Prompt::new(
+        ONBOARDING_PROMPT,
+        Some("How to work with Mr. Lister"),
+        None,
+    )]
 }
 
 #[cfg(test)]

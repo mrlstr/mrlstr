@@ -145,7 +145,90 @@ pub(super) fn invalid(field: &str, op: &str) -> Error {
     Error::Validation(format!("invalid Field {field} operator {op}"))
 }
 
-pub(super) fn choices(field: &Field) -> Result<Option<Vec<&str>>, Error> {
+/// Validate a saved View's filter, sort, and group against a schema with no
+/// index: the same operator, type, shape, secrecy, and `choices` rules the
+/// compiler applies, minus the tolerance for values readable Items already
+/// hold, which needs a snapshot.
+///
+/// # Errors
+/// [`Error::Validation`] naming the Field and operator, or the shape limit.
+pub fn validate_view(
+    fields: &[Field],
+    completable: bool,
+    filter: Option<&Filter>,
+    sort: &[super::SortKey],
+    group_by: Option<&super::GroupBy>,
+) -> Result<(), Error> {
+    if sort.len() > 3 {
+        return Err(Error::Validation("sort exceeds three Fields".into()));
+    }
+    let schema = Schema {
+        fields: fields.to_vec(),
+        completable,
+    };
+    if let Some(filter) = filter {
+        validate_shape(filter, 1, &mut 0)?;
+        validate_offline(&schema, filter)?;
+    }
+    for key in sort {
+        ordering_allowed(&schema, &key.field, false)?;
+    }
+    if let Some(group) = group_by {
+        ordering_allowed(&schema, &group.field, true)?;
+    }
+    Ok(())
+}
+
+fn validate_offline(schema: &Schema, filter: &Filter) -> Result<(), Error> {
+    match filter {
+        Filter::Leaf(leaf) => {
+            let reference = schema.field(&leaf.field, leaf.op.name())?;
+            validate_leaf(leaf, reference)?;
+            if let Some(field) = reference.field
+                && let Some(choices) = choices(field)?
+                && !matches!(leaf.op, Op::IsSet | Op::IsEmpty)
+                && operands(leaf)
+                    .iter()
+                    .any(|value| value.as_str().is_none_or(|v| !choices.contains(&v)))
+            {
+                return Err(invalid(&leaf.field, leaf.op.name()));
+            }
+            Ok(())
+        }
+        Filter::And { and: children } | Filter::Or { or: children } => children
+            .iter()
+            .try_for_each(|c| validate_offline(schema, c)),
+        Filter::Not { not } => validate_offline(schema, not),
+    }
+}
+
+/// The sort and group eligibility rule, shared with [`Compiler::ordering`].
+fn ordering_allowed<'a>(
+    schema: &'a Schema,
+    name: &str,
+    group: bool,
+) -> Result<Reference<'a>, Error> {
+    let op = if group { "group_by" } else { "sort" };
+    let r = schema.field(name, op)?;
+    let allowed = !r.secret
+        && if group {
+            r.parent
+                || r.created
+                || matches!(
+                    r.kind,
+                    FieldType::Select | FieldType::Checkbox | FieldType::Date
+                )
+        } else {
+            !r.parent && !matches!(r.kind, FieldType::Multiselect | FieldType::Relation)
+        };
+    if allowed {
+        Ok(r)
+    } else {
+        Err(invalid(name, op))
+    }
+}
+
+pub(crate) fn choices(field: &Field) -> Result<Option<Vec<&str>>, Error> {
     if !matches!(field.field_type, FieldType::Select | FieldType::Multiselect) {
         return Ok(None);
     }
@@ -428,22 +511,7 @@ impl Compiler<'_> {
     }
 
     fn ordering(&mut self, name: &str, dir: SortDir, group: bool) -> Result<Vec<Order>, Error> {
-        let op = if group { "group_by" } else { "sort" };
-        let r = self.schema.field(name, op)?;
-        let allowed = !r.secret
-            && if group {
-                r.parent
-                    || r.created
-                    || matches!(
-                        r.kind,
-                        FieldType::Select | FieldType::Checkbox | FieldType::Date
-                    )
-            } else {
-                !r.parent && !matches!(r.kind, FieldType::Multiselect | FieldType::Relation)
-            };
-        if !allowed {
-            return Err(invalid(name, op));
-        }
+        let r = ordering_allowed(self.schema, name, group)?;
         let mut col = self.column(name, r);
         if group && r.created {
             col = format!("substr({col},1,10)");

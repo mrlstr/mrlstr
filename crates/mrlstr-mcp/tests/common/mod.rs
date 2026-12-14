@@ -38,6 +38,10 @@ pub struct Setup {
 
 impl Setup {
     pub fn new(spaces: usize) -> TestResult<Self> {
+        Self::with_confirm_deletes(spaces, true)
+    }
+
+    pub fn with_confirm_deletes(spaces: usize, confirm_deletes: bool) -> TestResult<Self> {
         let state_root = tempfile::Builder::new().prefix("mcp-http-").tempdir()?;
         let data_root = tempfile::tempdir()?;
         let data = data_root.path().join("Personal");
@@ -57,7 +61,7 @@ impl Setup {
                     name: format!("Space {n}"),
                     icon: "home".into(),
                     color: "blue".into(),
-                    confirm_deletes: true,
+                    confirm_deletes,
                 },
                 &actor,
             )?;

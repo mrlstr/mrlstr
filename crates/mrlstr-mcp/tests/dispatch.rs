@@ -272,9 +272,8 @@ async fn list_addressing_and_secret_fields_omitted() -> TestResult {
     assert_eq!(fields[1]["secret"], true);
     assert_eq!(lists["lists"][0]["completable"], true);
     assert_eq!(lists["lists"][0]["kind"], "checklist");
-    // An unknown List in a granted Space is NOT_FOUND; a known one by id,
-    // slug path, and name path reaches the (not yet built) tool body, which
-    // reports INTERNAL with the "next build" hint rather than NOT_FOUND.
+    // An unknown List in a granted Space is NOT_FOUND; a known one is
+    // reached by id, slug path, and name path alike.
     expect_code(
         &mcp,
         "get_list",
@@ -294,11 +293,8 @@ async fn list_addressing_and_secret_fields_omitted() -> TestResult {
         "Space 0/reading".to_owned(),
         "space-0/Reading".to_owned(),
     ] {
-        let content = expect_code(&mcp, "get_list", json!({"list": list}), "INTERNAL").await?;
-        assert_eq!(
-            content["hint"],
-            "this tool arrives with the next Mr. Lister build"
-        );
+        let content = expect_ok(&mcp, "get_list", json!({"list": list})).await?;
+        assert_eq!(content["name"], "Reading");
     }
     expect_code(&mcp, "get_list", json!({"list": "Reading"}), "VALIDATION").await?;
     // A write that touches the Secret Field is refused before core runs.

@@ -4,6 +4,70 @@
   "title": "Mr. Lister List manifest, format v1",
   "type": "object",
   "required": ["format", "id", "name", "kind"],
+  "$defs": {
+    "fieldName": { "type": "string", "minLength": 1 },
+    "dir": { "enum": ["asc", "desc"], "default": "asc" },
+    "filter": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["field", "op"],
+          "properties": {
+            "field": { "$ref": "#/$defs/fieldName" },
+            "op": {
+              "enum": ["eq", "ne", "in", "lt", "lte", "gt", "gte", "contains", "starts_with", "is_set", "is_empty"]
+            },
+            "value": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["and"],
+          "properties": { "and": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "$ref": "#/$defs/filter" } } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["or"],
+          "properties": { "or": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "$ref": "#/$defs/filter" } } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["not"],
+          "properties": { "not": { "$ref": "#/$defs/filter" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "view": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "layout": { "enum": ["checklist", "table", "kanban", "cards"] },
+        "filter": { "$ref": "#/$defs/filter" },
+        "sort": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["field", "dir"],
+            "properties": { "field": { "$ref": "#/$defs/fieldName" }, "dir": { "$ref": "#/$defs/dir" } },
+            "additionalProperties": false
+          }
+        },
+        "group_by": {
+          "type": "object",
+          "required": ["field"],
+          "properties": { "field": { "$ref": "#/$defs/fieldName" }, "dir": { "$ref": "#/$defs/dir" } },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
   "properties": {
     "format": { "const": 1 },
     "id": { "type": "string", "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
@@ -25,14 +89,27 @@
           "type": {
             "enum": ["text", "number", "date", "select", "multiselect", "checkbox", "url", "rating", "relation"]
           },
-          "options": { "type": "object" },
+          "options": {
+            "type": "object",
+            "properties": {
+              "choices": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 256,
+                "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
           "sort": { "type": "string" },
           "secret": { "type": "boolean", "default": false }
         },
-        "additionalProperties": true
+        "additionalProperties": true,
+        "if": { "properties": { "type": { "enum": ["select", "multiselect"] } } },
+        "else": { "properties": { "options": { "not": { "required": ["choices"] } } } }
       }
     },
-    "views": { "type": "array", "items": { "type": "object" } },
+    "views": { "type": "array", "items": { "$ref": "#/$defs/view" } },
     "commit": {
       "type": "object",
       "properties": { "template": { "type": "string" } },

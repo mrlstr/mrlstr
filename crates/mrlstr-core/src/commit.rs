@@ -142,6 +142,12 @@ pub enum Op {
     ContextDelete,
     /// Migrate manifests to the current format.
     MigrateFormat,
+    /// Create a saved View.
+    CreateView,
+    /// Update a saved View.
+    UpdateView,
+    /// Delete a saved View.
+    DeleteView,
 }
 
 /// The object category an [`Op`] counts in its default subject.
@@ -161,6 +167,8 @@ pub enum ObjectCategory {
     ContextEntry,
     /// Manifests.
     Manifest,
+    /// Saved Views.
+    View,
 }
 
 impl ObjectCategory {
@@ -174,6 +182,7 @@ impl ObjectCategory {
             Self::Batch => "batch",
             Self::ContextEntry => "context entry",
             Self::Manifest => "manifest",
+            Self::View => "view",
         }
     }
 
@@ -187,11 +196,12 @@ impl ObjectCategory {
             Self::Batch => "batches",
             Self::ContextEntry => "context entries",
             Self::Manifest => "manifests",
+            Self::View => "views",
         }
     }
 }
 
-const OPS: [Op; 15] = [
+const OPS: [Op; 18] = [
     Op::InitSpace,
     Op::CreateList,
     Op::UpdateListSchema,
@@ -207,6 +217,9 @@ const OPS: [Op; 15] = [
     Op::ContextSet,
     Op::ContextDelete,
     Op::MigrateFormat,
+    Op::CreateView,
+    Op::UpdateView,
+    Op::DeleteView,
 ];
 
 impl Op {
@@ -228,6 +241,9 @@ impl Op {
             Self::ContextSet => "context_set",
             Self::ContextDelete => "context_delete",
             Self::MigrateFormat => "migrate_format",
+            Self::CreateView => "create_view",
+            Self::UpdateView => "update_view",
+            Self::DeleteView => "delete_view",
         }
     }
 
@@ -247,6 +263,7 @@ impl Op {
             Self::UndoBatch => ObjectCategory::Batch,
             Self::ContextSet | Self::ContextDelete => ObjectCategory::ContextEntry,
             Self::MigrateFormat => ObjectCategory::Manifest,
+            Self::CreateView | Self::UpdateView | Self::DeleteView => ObjectCategory::View,
         }
     }
 }

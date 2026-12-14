@@ -249,6 +249,7 @@ const PASSTHROUGH: &[&str] = &[
 /// under custom rules; the default rules keep every `_list.toml` at Propose,
 /// which is readable.
 const PASSTHROUGH_PREFIXES: &[&str] = &[
+    "Field \"",
     "duplicate Field key ",
     "invalid or reserved Field key ",
     "missing ",

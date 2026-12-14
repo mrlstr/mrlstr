@@ -357,8 +357,26 @@ impl ListManifest {
                 )));
             }
         }
+        for field in &self.fields {
+            let has_choices = field
+                .options
+                .as_ref()
+                .is_some_and(|options| options.contains_key("choices"));
+            if has_choices
+                && !matches!(field.field_type, FieldType::Select | FieldType::Multiselect)
+            {
+                return Err(Error::Validation(format!(
+                    "Field {:?} has choices but is not select or multiselect",
+                    field.key
+                )));
+            }
+            crate::query::choices(field)?;
+        }
         if let Some(commit) = &self.commit {
             validate_commit_template(&commit.template)?;
+        }
+        if let Some(name) = crate::view::duplicate_names(self) {
+            return Err(Error::Validation(format!("duplicate view name {name:?}")));
         }
         validate_finite(&Value::try_from(self)?)
     }

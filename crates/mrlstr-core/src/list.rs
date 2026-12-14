@@ -151,7 +151,7 @@ pub fn create(
             kind: input.kind,
             completable: input.completable,
             fields: input.fields,
-            views: vec![],
+            views: vec![crate::view::seed(input.kind)],
             commit: input
                 .commit_template
                 .map(|template| CommitTemplate { template }),
@@ -203,6 +203,20 @@ pub fn update_schema(
         .commit_template
         .map(|template| CommitTemplate { template });
     next.manifest.validate()?;
+    let broken = crate::view::broken_by(&old.manifest, &next.manifest);
+    if !broken.is_empty() {
+        return Err(Error::Validation(format!(
+            "schema change breaks Views: {}",
+            broken.join(", ")
+        )));
+    }
+    let narrowed = next.manifest.fields.iter().any(|field| {
+        old.manifest
+            .fields
+            .iter()
+            .find(|old| old.key == field.key)
+            .is_some_and(|old| old.options != field.options)
+    });
     let flipped: Vec<&str> = next
         .manifest
         .fields
@@ -225,11 +239,25 @@ pub fn update_schema(
                     next.field_type != field.field_type || next.secret != field.secret
                 })
         });
-    let items = if affects_items {
+    let items = if affects_items || narrowed {
         documents(space, &old)?
     } else {
         vec![]
     };
+    if narrowed && !affects_items {
+        // Reparsing under the new declaration applies the narrowed choices.
+        let offenders: Vec<String> = items
+            .iter()
+            .filter(|item| item.check_choices(&next.manifest).is_err())
+            .map(|item| item.id.to_string())
+            .collect();
+        if !offenders.is_empty() {
+            return Err(Error::Validation(format!(
+                "narrowed choices exclude Items: {}",
+                offenders.join(", ")
+            )));
+        }
+    }
     // Reparsing would accept plaintext that looks like an envelope as secret,
     // or expose an envelope as ordinary text; neither is a real conversion.
     if items
