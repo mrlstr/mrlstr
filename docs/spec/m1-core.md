@@ -310,6 +310,8 @@ abort with `Conflict { items }` containing conflicting Item ULIDs, leave HEAD,
 index, and worktree unchanged, and never write conflict markers. A conflicting
 manifest/Context Entry with no Item ULID uses an empty Item list and path detail
 in the diagnostic. Unlike path restore, inverses can conflict with later edits.
+`revert_commit`, `undo_batch`, and `restore_list` ship after M1; the shipped
+`history::log` pages Commits with Grant filtering (see DECISIONS, #15 history).
 
 ### Dirty-worktree rule
 
@@ -342,9 +344,14 @@ One Commit request carries at most 16 MiB in total.
 Default rules in order:
 
 1. `lists/**` → Grant level.
-2. `context/**` → Write.
-3. `_list.toml` → Propose (basename matching includes `lists/<slug>/_list.toml`).
+2. `context/**` → Grant level.
+3. `_list.toml` → Propose (basename matching includes `lists/<slug>/_list.toml`),
+   except that an added `lists/<one segment>/_list.toml` whose List ULID is
+   not in HEAD gets the Grant level, so a Write Grant can create a List.
 4. `_space.toml` → none.
+
+Rules 2 and 3 follow the amended ADR 0004; the original draft gave `context/**`
+a flat Write and had no creation exception.
 
 Read and Propose never authorize a direct Commit. Agent schema changes require
 Proposals later; M1 returns Permission rather than pretending to submit one.
@@ -516,26 +523,27 @@ pub fn update(space: &mut Space, list: Ulid, patches: Vec<ItemPatch>, actor: &Ac
 pub fn delete(space: &mut Space, list: Ulid, ids: &[Ulid], actor: &Actor) -> Result<WriteResult<()>>;
 pub fn move_to(profile: &mut Profile, from: ListRef, to: ListRef, ids: &[Ulid], actor: &Actor) -> Result<MoveResult>;
 // history
-pub fn log(space: &Space, query: HistoryQuery, actor: &Actor) -> Result<Vec<Commit>>;
+pub fn log(space: &Space, query: HistoryQuery, actor: &Actor, grant: &Grant) -> Result<HistoryPage>;
 pub fn revert_commit(space: &mut Space, oid: &Oid, actor: &Actor) -> Result<WriteResult<()>>;
 pub fn undo_batch(profile: &mut Profile, batch: Ulid, actor: &Actor) -> Result<WriteResult<()>>;
 pub fn restore_list(space: &mut Space, list: Ulid, oid: &Oid, actor: &Actor) -> Result<WriteResult<List>>;
 // context
-pub fn get(space: &Space, key: &str, actor: &Actor) -> Result<ContextEntry>;
-pub fn set(space: &mut Space, key: &str, input: ContextInput, actor: &Actor) -> Result<WriteResult<ContextEntry>>;
-pub fn list(space: &Space, actor: &Actor) -> Result<Vec<ContextEntry>>;
-pub fn delete(space: &mut Space, key: &str, actor: &Actor) -> Result<WriteResult<()>>;
+pub fn get(space: &Space, key: &str, actor: &Actor, grant: &Grant) -> Result<Option<ContextEntry>>;
+pub fn set(space: &Space, key: &str, value: &str, ttl: Option<Duration>, actor: &Actor, grant: &Grant) -> Result<WriteResult<ContextEntry>>;
+pub fn all(space: &Space, actor: &Actor, grant: &Grant) -> Result<Vec<ContextEntry>>;
+pub fn delete(space: &Space, key: &str, actor: &Actor, grant: &Grant) -> Result<WriteResult<()>>;
 // index
 pub fn rebuild(profile: &Profile, actor: &Actor) -> Result<()>;
 pub(crate) fn query(index: &Index, sql: &str, params: &[SqlValue], actor: &Actor) -> Result<Vec<IndexRow>>;
 
 pub enum Error {
     Permission { path: String, level: RuleLevel },
-    Conflict { items: Vec<Ulid> },
+    Conflict { items: Vec<Ulid>, paths: Vec<String> },
+    HeadMoved { expected: Option<Oid>, actual: Option<Oid> },
     Format { found: u32, supported: u32 },
     DirtyWorktree,
     NotFound,
-    Validation,
+    Validation(String),
     ConfirmationRequired { paths: Vec<String> },
     Published { oid: Oid, batch: Batch, source: Box<Error> },
 }
@@ -543,7 +551,15 @@ pub enum Error {
 
 `Permission` names the first denied path of the actual tree diff and the
 `RuleLevel` (`none`, `read`, `propose`, `write`) the Grant gives it, so a
-later Proposal flow can distinguish Propose from None.
+later Proposal flow can distinguish Propose from None. `Conflict` carries the
+conflicting Item ULIDs in `items` and the conflicting paths in `paths`; a
+manifest or Context Entry conflict has no Item ULID, so `items` is empty and
+`paths` names it. `HeadMoved` reports a lost publish race. `Validation`
+carries a core diagnostic that may name a path; it is the MCP boundary, not
+this type, that keeps paths out of Agent replies by forwarding only an
+allowlist of fixed messages and replacing the rest with a generic one.
+Context operations take a `Space` by shared reference because the write lock
+lives inside it.
 Internal raw query is read-only, parameterized, and never exposed to clients;
 the Actor's visible Spaces constrain results. Storage diagnostics accompany
 errors; this enum is the requested domain shape, not a decision to hide I/O

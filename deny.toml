@@ -26,7 +26,8 @@ exceptions = [
 #   rusqlite  grants.db and the index
 #   argon2    Agent Token hashing
 #   zeroize   secret buffer clearing
-#   keyring   stdio bridge token storage (arrives with M3 T12)
+#   keyring   stdio bridge token storage in the OS keychain (native stores only)
+#   reqwest   stdio bridge HTTP client to the loopback server (no default features)
 #   rand      Agent Token and Cursor OS entropy
 #   getrandom OS entropy and platform support
 #   sha2      Agent Token cache digests and Cursor request hashing

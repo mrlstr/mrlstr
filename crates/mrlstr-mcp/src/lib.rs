@@ -218,14 +218,3 @@ impl ServerHandler for Server {
         })
     }
 }
-
-/// Serve the fail-closed scaffold over MCP stdio; the bridge replaces this.
-///
-/// # Errors
-/// Returns transport or protocol errors during initialization or serving.
-pub async fn serve_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use rmcp::ServiceExt;
-    let service = Server::default().serve(rmcp::transport::stdio()).await?;
-    service.waiting().await?;
-    Ok(())
-}

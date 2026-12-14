@@ -896,3 +896,73 @@ fn agent_renames_are_not_deletions() -> TestResult {
     assert!(matches!(result.value[0].kind, ChangeKind::Renamed { .. }));
     fixture.assert_clean()
 }
+
+/// S0: the pathspec guard refuses `_space.toml` and any traversal, for every
+/// Grant level, by both the rule table and the Writer, leaving HEAD untouched.
+#[test]
+fn pathspec_refuses_space_manifest_and_traversal() -> TestResult {
+    let fixture = Fixture::with_list()?;
+    let head = fixture.head()?;
+
+    for level in [GrantLevel::Read, GrantLevel::Propose, GrantLevel::Write] {
+        let grant = agent_grant(level);
+        assert_eq!(
+            grant.level_for("_space.toml")?,
+            RuleLevel::None,
+            "{level:?}"
+        );
+        denied(
+            fixture.writer().commit(
+                &agent(),
+                &grant,
+                &request(
+                    Op::MigrateFormat,
+                    vec![write("_space.toml", SPACE_TOML.replace("Home", "Away"))],
+                ),
+            ),
+            "_space.toml",
+            RuleLevel::None,
+        );
+        assert_untouched(&fixture, &head, 2)?;
+
+        for path in [
+            "../_space.toml",
+            "lists/../_space.toml",
+            "lists/reading/../../_space.toml",
+            "lists/reading/../../../outside.md",
+            "..",
+            "lists/./reading/item.md",
+            "/lists/reading/item.md",
+            "lists\\reading\\..\\..\\_space.toml",
+        ] {
+            let result = fixture.writer().commit(
+                &agent(),
+                &grant,
+                &request(Op::UpdateItems, vec![write(path, item("Edited"))]),
+            );
+            assert!(
+                matches!(result, Err(Error::Validation(_) | Error::Permission { .. })),
+                "{level:?} {path}: {result:?}"
+            );
+            if let Err(Error::Permission { path: named, .. }) = &result {
+                assert!(named.starts_with(path) || named == "_space.toml", "{named}");
+            }
+            assert_untouched(&fixture, &head, 2)?;
+        }
+    }
+
+    // The human's implicit Grant is not a bypass for traversal either.
+    let result = fixture.writer().commit(
+        &human(),
+        &human_grant(),
+        &request(
+            Op::UpdateItems,
+            vec![write("lists/reading/../../_space.toml", item("Edited"))],
+        ),
+    );
+    assert!(
+        matches!(result, Err(Error::Validation(_) | Error::Permission { .. })),
+        "{result:?}"
+    );
+    assert_untouched(&fixture, &head, 2)
+}

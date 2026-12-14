@@ -3,6 +3,7 @@
 
 mod agents_page;
 mod commands;
+mod logging;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -43,6 +44,10 @@ pub fn launch(args: impl Iterator<Item = String>) -> Launch {
         return Ok(Arc::new(AppState::new(profile, agents, None)));
     };
     let agents = Arc::new(agents::open(&profile)?);
+    // Only the serving window writes under the private state directory
+    // (created owner-only by agents::open), so only it installs the log that
+    // receives INTERNAL error detail.
+    logging::install(&profile.paths().state);
     let serve =
         mrlstr_mcp::serve_http_locked(Arc::clone(&profile), Arc::clone(&agents), LOOPBACK, lock);
     let server = tauri::async_runtime::block_on(serve)?;

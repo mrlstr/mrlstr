@@ -201,7 +201,12 @@ pub fn map(error: &Error, access: Access, grant: Option<&Grant>) -> ToolError {
         | Error::Serialize(_)
         | Error::Index(_)
         | Error::IndexJson(_)
-        | Error::IndexParse { .. } => ToolError::internal(),
+        | Error::IndexParse { .. } => {
+            // The reply carries the fixed message; the detail, which may name
+            // a path, goes to the local log only.
+            log::error!(target: "mrlstr_mcp::internal", "{error}");
+            ToolError::internal()
+        }
     }
 }
 

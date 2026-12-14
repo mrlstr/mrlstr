@@ -21,6 +21,8 @@ mrlstr-mcp.workspace = true
 tauri.workspace = true
 serde.workspace = true
 ulid.workspace = true
+log.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 mrlstr-core = { workspace = true, features = ["test-seams"] }

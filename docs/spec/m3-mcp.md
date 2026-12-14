@@ -722,7 +722,7 @@ the local log.
 so no token lives in configuration. It reads `~/.mrlstr/mcp.json`, forwards
 each stdio JSON-RPC message to the loopback URL over HTTP, and writes replies
 back. Token source, in order: `MRLSTR_TOKEN`, then the OS keychain (`keyring`
-3, platform-native backends only) under service `mrlstr`, account
+4, `v1` feature, platform-native stores only) under service `mrlstr`, account
 `<profile>/<client>`, where `--client <name>` defaults from `.mcp.json`.
 `<profile>` is the `profile` field of `mcp.json`, so the bridge knows the
 account before it holds a token; `pair_complete` and `whoami` return the
@@ -891,9 +891,10 @@ to main, and runs `code-review` before merge.
 | T14 | Docs: real `skills/mrlstr/SKILL.md` (under 200 lines), `.mcp.json`, M1 spec corrections (#34 Conflict paths, `ContextInput` -> real signature), `m1-core.md` Permissions default rules updated to the amended ADR 0004, README status | light | light | T8 |
 | T15 | Dogfood (D23) and manual acceptance with Claude Code and Copilot CLI | Will + light | n/a | T11, T12 |
 
-New crates (T2, T5, T12): `argon2` 0.6, `zeroize` 1, `subtle` 2, `keyring` 3
-(native backends only), `axum` 0.8, `rand` 0.10 direct. Provenance follows
-the S1 pattern; `argon2`, `zeroize`, `rmcp`, and `keyring` join the
+New crates (T2, T5, T12): `argon2` 0.6, `zeroize` 1, `subtle` 2, `keyring` 4
+(`v1` feature, native stores only), `axum` 0.8, `rand` 0.10 direct, and
+`reqwest` 0.13 without default features as the bridge client. Provenance follows
+the S1 pattern; `argon2`, `zeroize`, `rmcp`, `keyring`, and `reqwest` join the
 review-on-bump list in `deny.toml` comments and the Dependabot config.
 
 ## Design notes
