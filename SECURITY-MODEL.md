@@ -319,6 +319,7 @@ default feature.
 reqwest 0.13 (https://github.com/seanmonstar/reqwest, MIT OR Apache-2.0) is
 a dev-dependency only, with no default features, used as the HTTP client in
 the server tests. It never ships; review bumps for test behaviour only.
+
 ## Reporting
 
 Report vulnerabilities through the process in [SECURITY.md](SECURITY.md):

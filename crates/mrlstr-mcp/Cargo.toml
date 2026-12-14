@@ -17,12 +17,12 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+ulid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 mrlstr-core = { workspace = true, features = ["test-seams"] }
 reqwest.workspace = true
-ulid.workspace = true
 
 [lints]
 workspace = true

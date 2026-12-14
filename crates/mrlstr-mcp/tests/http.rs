@@ -3,7 +3,6 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -188,6 +187,25 @@ impl Mcp {
             .await
     }
 
+    async fn get(&self) -> TestResult<Response> {
+        Ok(self
+            .client
+            .get(&self.url)
+            .headers(self.headers())
+            .header("accept", "text/event-stream")
+            .send()
+            .await?)
+    }
+
+    async fn delete(&self) -> TestResult<Response> {
+        Ok(self
+            .client
+            .delete(&self.url)
+            .headers(self.headers())
+            .send()
+            .await?)
+    }
+
     async fn list_tools(&self, id: u64) -> TestResult<Response> {
         self.post(json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}))
             .await
@@ -347,6 +365,7 @@ async fn origin_rejected_dns_rebinding() -> TestResult {
             .await?;
         assert_eq!(response.status(), StatusCode::OK, "{origin}");
     }
+    handle.flush_audit().await;
     let audit = agents.audit_recent(10)?;
     let forbidden = audit
         .iter()
@@ -380,6 +399,7 @@ async fn unauthenticated_401_has_no_www_authenticate() -> TestResult {
         .post_raw(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#)
         .await?;
     assert_eq!(batch.status(), StatusCode::BAD_REQUEST);
+    handle.flush_audit().await;
     let audit = agents.audit_recent(10)?;
     let denied = audit
         .iter()
@@ -426,7 +446,9 @@ async fn session_bound_to_token() -> TestResult {
     let mut thief = Mcp::new(&handle, Some(&second));
     thief.session = Some(session.clone());
     assert_eq!(thief.list_tools(3).await?.status(), StatusCode::NOT_FOUND);
-    // The owner's session is intact after the attempt.
+    assert_eq!(thief.get().await?.status(), StatusCode::NOT_FOUND);
+    assert_eq!(thief.delete().await?.status(), StatusCode::NOT_FOUND);
+    // The owner's session is intact after the attempts.
     assert_eq!(owner.list_tools(4).await?.status(), StatusCode::OK);
     // A session presented with no bearer is 401, never served.
     let mut anonymous = Mcp::new(&handle, None);
@@ -435,21 +457,51 @@ async fn session_bound_to_token() -> TestResult {
         anonymous.list_tools(5).await?.status(),
         StatusCode::UNAUTHORIZED
     );
-    // Revoking the second token deletes its sessions.
+    assert_eq!(anonymous.get().await?.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.delete().await?.status(), StatusCode::UNAUTHORIZED);
+    // A wrong secret under a live token id does not close the owner's sessions.
+    let bogus = format!("{}{}", &first[..31], "z".repeat(52));
+    let mut forger = Mcp::new(&handle, Some(&bogus));
+    forger.session = Some(session.clone());
+    assert_eq!(
+        forger.list_tools(6).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(owner.list_tools(7).await?.status(), StatusCode::OK);
+    // Revoking the second token deletes its sessions, with no request from
+    // the revoked token: the session id is gone for everyone.
     let mut other = Mcp::new(&handle, Some(&second));
     other.initialize().await?;
     let other_session = other.session.clone().ok_or("no session")?;
     agents.revoke(second_id, &setup.human())?;
-    assert_eq!(
-        other.list_tools(6).await?.status(),
-        StatusCode::UNAUTHORIZED
-    );
     let mut resurrect = Mcp::new(&handle, Some(&first));
     resurrect.session = Some(other_session);
     assert_eq!(
-        resurrect.list_tools(7).await?.status(),
+        resurrect.list_tools(8).await?.status(),
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        other.list_tools(9).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    handle.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoke_closes_open_streams() -> TestResult {
+    let setup = Setup::new(1)?;
+    let agents = setup.agents()?;
+    let (agent_id, token) = setup.token(&agents)?;
+    let handle = setup.serve(&agents).await?;
+    let mut mcp = Mcp::new(&handle, Some(&token));
+    mcp.initialize().await?;
+    // The standalone SSE stream stays open until the session ends.
+    let stream = mcp.get().await?;
+    assert_eq!(stream.status(), StatusCode::OK);
+    agents.revoke(agent_id, &setup.human())?;
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.bytes()).await;
+    assert!(ended.is_ok(), "the stream outlived the revoke");
     handle.stop().await?;
     Ok(())
 }
@@ -469,10 +521,15 @@ async fn revoked_token_denied_next_call() -> TestResult {
     let (status, text) = code_of(response).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(text, r#"{"code":"NOT_PAIRED"}"#);
+    // The revoked client can still pair again, stale session id and all.
+    let pairing = mcp
+        .post(json!({"jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"pair_request","arguments":{"name":"Scout"}}}))
+        .await?;
+    assert_eq!(pairing.status(), StatusCode::OK);
     handle.stop().await?;
     Ok(())
 }
-
 #[tokio::test]
 async fn paused_refuses_every_call() -> TestResult {
     let setup = Setup::new(1)?;
@@ -507,6 +564,7 @@ async fn paused_refuses_every_call() -> TestResult {
     assert_eq!(value["error"]["data"]["code"], json!("PAUSED"));
     // tools/list and ping still answer while Paused.
     assert_eq!(paired.list_tools(10).await?.status(), StatusCode::OK);
+    handle.flush_audit().await;
     let audit = agents.audit_recent(100)?;
     let paused: u32 = audit
         .iter()
@@ -531,17 +589,27 @@ async fn rate_limit_and_payload_caps() -> TestResult {
     let agents = setup.agents()?;
     let (_, token) = setup.token(&agents)?;
     let handle = setup.serve(&agents).await?;
-    let mcp = Mcp::new(&handle, Some(&token));
-    // Warm the cache and start the per-token windows.
+    let mcp = Arc::new(Mcp::new(&handle, Some(&token)));
+    // Warm the cache; the per-token windows start with the first call.
     assert_eq!(mcp.list_tools(1).await?.status(), StatusCode::OK);
-    let mut statuses = vec![];
+    // 21 concurrent mutating calls: exactly 20 pass and the 21st is 429.
+    let mut tasks = vec![];
     for n in 0..21 {
-        statuses.push(mcp.call(n, "add_items").await?.status());
+        let mcp = Arc::clone(&mcp);
+        tasks.push(tokio::spawn(async move {
+            mcp.call(n, "add_items").await.map(|r| r.status())
+        }));
     }
-    assert!(
-        statuses[..20].iter().all(|s| *s == StatusCode::OK),
-        "{statuses:?}"
-    );
+    let mut statuses = vec![];
+    for task in tasks {
+        statuses.push(task.await??);
+    }
+    let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let limited = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((ok, limited), (20, 1), "{statuses:?}");
     let last = mcp.call(99, "add_items").await?;
     assert_eq!(last.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(last.headers().get("retry-after").is_some());
@@ -567,6 +635,7 @@ async fn rate_limit_and_payload_caps() -> TestResult {
     let exact = "x".repeat(1024 * 1024);
     let response = mcp.post_raw(&exact).await?;
     assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    handle.flush_audit().await;
     let audit = agents.audit_recent(100)?;
     let limited: u32 = audit
         .iter()
@@ -577,7 +646,6 @@ async fn rate_limit_and_payload_caps() -> TestResult {
     handle.stop().await?;
     Ok(())
 }
-
 /// POST `total` bytes in 64 KiB chunks with no Content-Length; returns the status.
 async fn chunked_post(port: u16, token: &str, total: usize) -> TestResult<u16> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -614,7 +682,7 @@ async fn chunked_post(port: u16, token: &str, total: usize) -> TestResult<u16> {
     Ok(status)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_auth_bucket_limits_401_flood() -> TestResult {
     let setup = Setup::new(1)?;
     let agents = setup.agents()?;
@@ -629,12 +697,30 @@ async fn pre_auth_bucket_limits_401_flood() -> TestResult {
         },
     )
     .await?;
-    let paired = Mcp::new(&handle, Some(&token));
+    let paired = Arc::new(Mcp::new(&handle, Some(&token)));
     assert_eq!(paired.list_tools(1).await?.status(), StatusCode::OK);
-    let anonymous = Mcp::new(&handle, None);
-    let mut seen = vec![];
+    let anonymous = Arc::new(Mcp::new(&handle, None));
+    // The flood and the cached Agent's calls run at the same time.
+    let mut flood = vec![];
     for n in 0..40 {
-        seen.push(anonymous.call(n, "whoami").await?.status());
+        let anonymous = Arc::clone(&anonymous);
+        flood.push(tokio::spawn(async move {
+            anonymous.call(n, "whoami").await.map(|r| r.status())
+        }));
+    }
+    let mut warm = vec![];
+    for n in 0..50 {
+        let paired = Arc::clone(&paired);
+        warm.push(tokio::spawn(async move {
+            paired.list_tools(100 + n).await.map(|r| r.status())
+        }));
+    }
+    let mut seen = vec![];
+    for task in flood {
+        seen.push(task.await??);
+    }
+    for task in warm {
+        assert_eq!(task.await??, StatusCode::OK);
     }
     let unauthorized = seen
         .iter()
@@ -644,15 +730,9 @@ async fn pre_auth_bucket_limits_401_flood() -> TestResult {
         .iter()
         .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
         .count();
-    assert!(unauthorized <= 20 && limited >= 19, "{seen:?}");
-    // A cached Agent keeps its full budget during the flood.
-    for n in 0..50 {
-        assert_eq!(
-            paired.list_tools(100 + n).await?.status(),
-            StatusCode::OK,
-            "{n}"
-        );
-    }
+    assert_eq!(unauthorized + limited, 40, "{seen:?}");
+    assert!(unauthorized <= 20 && limited >= 20, "{seen:?}");
+    handle.flush_audit().await;
     let audit = agents.audit_recent(100)?;
     let rows_401 = audit.iter().filter(|e| e.code == "401").count();
     let rows_429 = audit.iter().filter(|e| e.code == "429").count();
@@ -672,8 +752,21 @@ async fn pre_auth_bucket_limits_401_flood() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn argon2_concurrency_capped() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let setup = Setup::new(1)?;
-    let agents = setup.agents()?;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (counter, high) = (Arc::clone(&in_flight), Arc::clone(&peak));
+    let agents = Arc::new(
+        agents::open(&setup.profile)?.with_cold_verification_hook(move || {
+            // Hold every verification inside the cold path for a while so
+            // the eight requests overlap and the cap is what bounds them.
+            let now = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            high.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }),
+    );
     let mut tokens = vec![];
     for _ in 0..8 {
         tokens.push(setup.token(&agents)?.1);
@@ -683,7 +776,7 @@ async fn argon2_concurrency_capped() -> TestResult {
         Arc::clone(&agents),
         LOOPBACK,
         Limits {
-            verify_wait: Duration::from_millis(1),
+            verify_wait: Duration::from_millis(50),
             pre_auth_per_second: 1000,
         },
     )
@@ -704,15 +797,43 @@ async fn argon2_concurrency_capped() -> TestResult {
             other => panic!("{other}"),
         }
     }
+    // Four slots, 300 ms each, 50 ms of patience: exactly four verify and
+    // the rest are turned away after waiting.
+    assert_eq!((ok, limited), (4, 4));
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+    // Disconnecting mid-verification does not free a slot early: a client
+    // that gives up still occupies its slot until argon2id finishes.
+    peak.store(0, Ordering::SeqCst);
+    let mut tasks = vec![];
+    for token in &tokens {
+        let mcp = Mcp::new(&handle, Some(token));
+        tasks.push(tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(100), mcp.list_tools(1)).await
+        }));
+    }
+    for task in tasks {
+        let _ = task.await?;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
-        handle.peak_cold_verifications() <= 4,
+        peak.load(Ordering::SeqCst) <= 4,
         "peak {}",
-        handle.peak_cold_verifications()
+        peak.load(Ordering::SeqCst)
     );
-    assert!(ok >= 1 && ok + limited == 8, "ok={ok} limited={limited}");
-    // With a patient wait every token verifies.
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
     handle.stop().await?;
-    let handle = setup.serve(&agents).await?;
+    // With a patient wait every token verifies, four at a time.
+    peak.store(0, Ordering::SeqCst);
+    let handle = serve_http_with(
+        Arc::clone(&setup.profile),
+        Arc::clone(&agents),
+        LOOPBACK,
+        Limits {
+            verify_wait: Duration::from_secs(5),
+            pre_auth_per_second: 1000,
+        },
+    )
+    .await?;
     let mut tasks = vec![];
     for token in &tokens {
         let mcp = Mcp::new(&handle, Some(token));
@@ -723,11 +844,10 @@ async fn argon2_concurrency_capped() -> TestResult {
     for task in tasks {
         assert_eq!(task.await??, StatusCode::OK);
     }
-    assert!(handle.peak_cold_verifications() <= 4);
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
     handle.stop().await?;
     Ok(())
 }
-
 #[tokio::test]
 async fn token_never_logged_or_in_discovery() -> TestResult {
     let setup = Setup::new(1)?;
@@ -781,7 +901,6 @@ async fn state_files_owner_only() -> TestResult {
             }
         }
     }
-    let _ = Path::new("");
     handle.stop().await?;
     Ok(())
 }

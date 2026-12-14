@@ -18,7 +18,7 @@ use std::{
     io::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -44,6 +44,10 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// A running loopback MCP server. Dropping it stops the server; only
 /// [`ServerHandle::stop`] also deletes the discovery file.
+///
+/// `mcp.lock` is shared with every in-flight handler and verification job,
+/// so it is released only when the last of them has finished, even when
+/// `stop` gives up waiting or the handle is dropped mid-request.
 pub struct ServerHandle {
     url: String,
     port: u16,
@@ -52,8 +56,8 @@ pub struct ServerHandle {
     shared: Arc<Shared>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
+    ticker: Option<JoinHandle<()>>,
     _profile: Arc<Profile>,
-    _lock: File,
 }
 
 impl ServerHandle {
@@ -85,17 +89,23 @@ impl ServerHandle {
         result
     }
 
-    /// Peak number of concurrent cold argon2id verifications so far.
+    /// Write every buffered Audit Event now instead of at the next tick.
     #[doc(hidden)]
-    pub fn peak_cold_verifications(&self) -> usize {
-        self.shared.peak_cold_verifications()
+    pub async fn flush_audit(&self) {
+        self.shared.flush_audit(true).await;
     }
 
     async fn shutdown(&mut self) -> Result<(), Error> {
+        self.agents.clear_revoke_hook();
         self.shared.cancel_sessions();
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
         }
+        if let Some(ticker) = self.ticker.take() {
+            ticker.abort();
+            let _ = ticker.await;
+        }
+        self.shared.flush_audit(true).await;
         let Some(task) = self.task.take() else {
             return Ok(());
         };
@@ -113,9 +123,13 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
+        self.agents.clear_revoke_hook();
         self.shared.cancel_sessions();
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
+        }
+        if let Some(ticker) = self.ticker.take() {
+            ticker.abort();
         }
         if let Some(task) = self.task.take() {
             task.abort();
@@ -185,7 +199,20 @@ pub async fn serve_http_with(
     let port = listener.local_addr()?.port();
     agents.set_port(port)?;
     let url = format!("http://127.0.0.1:{port}/mcp");
-    let shared = Arc::new(Shared::new(Arc::clone(&agents), port, limits));
+    let shared = Arc::new(Shared::new(
+        Arc::clone(&agents),
+        port,
+        limits,
+        Arc::new(lock),
+        tokio::runtime::Handle::current(),
+    ));
+    // Weak, so the hook never keeps the lock alive after the server is gone.
+    let hooked: Weak<Shared> = Arc::downgrade(&shared);
+    agents.on_revoke(move |agent| {
+        if let Some(shared) = hooked.upgrade() {
+            shared.revoke_agent(agent);
+        }
+    });
     let router = Router::new()
         .route("/mcp", any(guard::handle))
         .with_state(Arc::clone(&shared))
@@ -198,6 +225,13 @@ pub async fn serve_http_with(
             })
             .into_future(),
     );
+    let ticking = Arc::clone(&shared);
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(guard::AUDIT_FLUSH).await;
+            ticking.flush_audit(true).await;
+        }
+    });
     let mut handle = ServerHandle {
         url,
         port,
@@ -206,8 +240,8 @@ pub async fn serve_http_with(
         shared,
         shutdown: Some(sender),
         task: Some(task),
+        ticker: Some(ticker),
         _profile: profile,
-        _lock: lock,
     };
     if let Err(error) = write_discovery(&root, &handle.url, &profile_name) {
         let _ = handle.shutdown().await;

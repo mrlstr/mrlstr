@@ -105,7 +105,10 @@ front. Layers, outermost first:
 
 Layer 2: `Host` must equal `127.0.0.1:<port>` or `localhost:<port>`; when
 `Origin` is present it must be `null`, `http://127.0.0.1[:port]`, or
-`http://localhost[:port]`. Anything else is 403 before any JSON-RPC parsing.
+`http://localhost[:port]`; a POST must declare `Content-Type:
+application/json`, which keeps a page's no-CORS form POST out of every
+bucket. Anything else is 403 before any JSON-RPC parsing, and before a byte
+of body is read. A body that takes longer than 15 seconds to arrive is 408.
 rmcp's own host and origin allowlists are also configured with the same
 values as a second net, never as the primary check.
 
@@ -156,7 +159,10 @@ accepted for transport continuity only, and no Actor, Grant, or token is
 stored in rmcp session state. A token revoked mid-session gets 401 on its
 next request. Layer 3 records the `token_id` that created each
 `Mcp-Session-Id`; a request presenting that session id with a different
-token gets 404 (session unknown), and revoking a token deletes its sessions.
+token gets 404 (session unknown), and revoking a token deletes its sessions
+through `Agents::on_revoke`, without waiting for the revoked token's next
+request. A failed verification never deletes sessions: the token id is not
+secret, so a wrong secret under a live id must not disturb the real Agent.
 
 ```mermaid
 sequenceDiagram
