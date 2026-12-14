@@ -691,25 +691,50 @@ async fn state_files_owner_only() -> TestResult {
     Ok(())
 }
 
+fn warm_budget() -> Option<Duration> {
+    if cfg!(debug_assertions) || cfg!(windows) {
+        return None;
+    }
+    let base = Duration::from_millis(50);
+    Some(if std::env::var_os("CI").is_some() {
+        base * 3
+    } else {
+        base
+    })
+}
+
 #[tokio::test]
 async fn mcp_round_trip_warm() -> TestResult {
     let setup = Setup::new(1)?;
     let agents = setup.agents()?;
     let (_, token) = setup.token(&agents)?;
     let handle = setup.serve(&agents).await?;
-    let mcp = Mcp::new(&handle, Some(&token));
-    assert_eq!(mcp.list_tools(1).await?.status(), StatusCode::OK);
+    let mut mcp = Mcp::new(&handle, Some(&token));
+    assert_eq!(mcp.initialize().await?.status(), StatusCode::OK);
+    assert_eq!(mcp.call(2, "whoami").await?.status(), StatusCode::OK);
     let mut worst = Duration::ZERO;
     for n in 0..20 {
         let start = Instant::now();
-        assert_eq!(mcp.list_tools(10 + n).await?.status(), StatusCode::OK);
+        assert_eq!(mcp.call(10 + n, "whoami").await?.status(), StatusCode::OK);
         worst = worst.max(start.elapsed());
     }
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     eprintln!(
-        "PERF mcp_round_trip_warm(tools/list, debug): {:.3}s",
+        "PERF mcp_round_trip_warm(whoami, {build}): {:.3}s",
         worst.as_secs_f64()
     );
-    // The 50 ms gate is the release perf suite's; here only the cache path is asserted.
+    // The spec's < 50 ms warm budget is gated in release only, 3x in CI and
+    // not on Windows, the pattern core's perf suite uses.
+    if let Some(budget) = warm_budget() {
+        assert!(
+            worst < budget,
+            "warm round trip {worst:?} exceeds {budget:?}"
+        );
+    }
     let (hits, lookups, verifications) = agents.counters();
     assert_eq!(
         verifications, 1,

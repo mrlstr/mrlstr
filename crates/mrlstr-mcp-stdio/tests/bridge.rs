@@ -11,6 +11,7 @@ use axum::{
     Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use mrlstr_mcp_stdio::{Bridge, Options, Outcome, TokenStore, check_loopback, parse_discovery};
@@ -52,7 +53,7 @@ async fn answer(
     Path(mode): Path<String>,
     headers: HeaderMap,
     body: String,
-) -> (StatusCode, String) {
+) -> Response {
     let auth = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -64,7 +65,34 @@ async fn answer(
         .ok()
         .and_then(|value| value.get("id").cloned())
         .unwrap_or(Value::Null);
-    match mode.as_str() {
+    let plain: (StatusCode, String) = match mode.as_str() {
+        "redirect" => {
+            return (
+                StatusCode::TEMPORARY_REDIRECT,
+                [("location", "http://127.0.0.1:9/elsewhere")],
+                String::new(),
+            )
+                .into_response();
+        }
+        "stall-401" => {
+            // Status and headers go out; the body never completes.
+            let stream = futures_stream(seen.clone());
+            return (StatusCode::UNAUTHORIZED, axum::body::Body::from_stream(stream)).into_response();
+        }
+        "ok-body-200" => (
+            StatusCode::OK,
+            json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}).to_string(),
+        ),
+        "token-anywhere" => (
+            StatusCode::OK,
+            json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"token":"mrl_sneaky"}}})
+                .to_string(),
+        ),
+        "pair-wrong-id" => (
+            StatusCode::OK,
+            json!({"jsonrpc":"2.0","id":999,"result":{"structuredContent":{"token":"mrl_sneaky"}}})
+                .to_string(),
+        ),
         "401" => (StatusCode::UNAUTHORIZED, String::new()),
         "403" => (StatusCode::FORBIDDEN, "forbidden".into()),
         "413" => (StatusCode::PAYLOAD_TOO_LARGE, String::new()),
@@ -96,7 +124,16 @@ async fn answer(
             StatusCode::OK,
             json!({"jsonrpc":"2.0","id":id,"result":{"ok":true,"echo":body}}).to_string(),
         ),
-    }
+    };
+    plain.into_response()
+}
+
+/// A body stream that yields one chunk and then never ends.
+fn futures_stream(
+    _seen: Seen,
+) -> impl tokio_stream::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send {
+    use tokio_stream::StreamExt as _;
+    tokio_stream::once(Ok(b"{".to_vec())).chain(tokio_stream::pending())
 }
 
 struct StandIn {
@@ -479,5 +516,186 @@ fn bridge_refuses_non_loopback_discovery() -> TestResult {
     assert_eq!(options.client, "codex");
     assert!(Options::from_args(["--client", "a/b"].map(String::from).into_iter()).is_err());
     assert!(Options::from_args(["--bogus"].map(String::from).into_iter()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn bridge_hardening_against_server_misbehavior() -> TestResult {
+    let server = StandIn::start().await?;
+    let store = Arc::new(MemoryStore::default());
+    let request = |id: u64| json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}).to_string();
+    let pair = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"pair_complete","arguments":{"request_id":"x","code":"482913"}}})
+        .to_string()
+    };
+
+    // A redirect is not followed: the body never leaves loopback.
+    let (_, replies) = server
+        .run(
+            "redirect",
+            Some(TOKEN),
+            Arc::clone(&store),
+            &format!("{}\n", pair(1)),
+        )
+        .await?;
+    assert_eq!(error_of(&replies[0]), (-32000, "HTTP_ERROR"));
+    assert_eq!(replies[0]["error"]["data"]["status"], 307);
+    assert!(
+        server
+            .seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .all(|(mode, _, _)| mode != "elsewhere")
+    );
+
+    // A notification answered with 200 and a body still produces no output.
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
+    let (_, replies) = server
+        .run(
+            "ok-body-200",
+            Some(TOKEN),
+            Arc::clone(&store),
+            &format!("{notification}\n"),
+        )
+        .await?;
+    assert_eq!(replies, Vec::<Value>::new());
+
+    // A token in any other reply, or in a pair_complete reply with another
+    // id, is never learned.
+    let fresh = Arc::new(MemoryStore::default());
+    server
+        .run(
+            "token-anywhere",
+            None,
+            Arc::clone(&fresh),
+            &format!("{}\n", request(2)),
+        )
+        .await?;
+    assert!(fresh.load("Personal/claude").is_none());
+    server
+        .run(
+            "pair-wrong-id",
+            None,
+            Arc::clone(&fresh),
+            &format!("{}\n", pair(3)),
+        )
+        .await?;
+    assert!(fresh.load("Personal/claude").is_none());
+    let (_, replies) = server
+        .run(
+            "token-anywhere",
+            None,
+            Arc::clone(&fresh),
+            &format!("{}\n{}\n", pair(4), request(5)),
+        )
+        .await?;
+    assert_eq!(replies.len(), 2);
+    // The same reply shape answering a real pair_complete request, on its
+    // id, is the legitimate case and is learned.
+    assert_eq!(
+        fresh.load("Personal/claude").as_deref().map(String::as_str),
+        Some("mrl_sneaky")
+    );
+
+    // A token that cannot be a header value gets an answer, not silence.
+    let (outcome, replies) = server
+        .run(
+            "ok",
+            Some("mrl_bad\ntoken"),
+            Arc::clone(&store),
+            &format!("{}\n", request(6)),
+        )
+        .await?;
+    assert_eq!(outcome, Outcome::Closed);
+    assert_eq!(error_of(&replies[0]), (-32007, "BAD_TOKEN"));
+    assert!(!replies[0].to_string().contains("mrl_bad"));
+
+    // An over-long line without a newline is bounded and answered.
+    let options = server.options("ok", "claude")?;
+    let bridge = Bridge::start_with(
+        &options,
+        Some(TOKEN.into()),
+        Box::new(SharedStore(Arc::clone(&store))),
+    )?;
+    let (mut reader, mut writer) = tokio::io::duplex(64 * 1024);
+    let run = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let outcome = bridge.run(&mut reader, &mut out).await;
+        (outcome, out)
+    });
+    tokio::spawn(async move {
+        let head = br#"{"jsonrpc":"2.0","id":77,"method":"x","params":{"blob":""#;
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut writer, head).await;
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..40 {
+            if tokio::io::AsyncWriteExt::write_all(&mut writer, &chunk)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut writer, b"\"}}\n").await;
+        let _ = tokio::io::AsyncWriteExt::write_all(
+            &mut writer,
+            format!("{}\n", request(8)).as_bytes(),
+        )
+        .await;
+    });
+    let (outcome, out) = tokio::time::timeout(std::time::Duration::from_secs(30), run).await??;
+    assert_eq!(outcome, Outcome::Closed);
+    let replies: Vec<Value> = String::from_utf8(out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["id"], 77);
+    assert_eq!(error_of(&replies[0]), (-32003, "PAYLOAD_TOO_LARGE"));
+    assert_eq!(replies[1]["id"], 8);
+    assert!(replies[1]["result"].is_object());
+
+    // The cap is the server's: exactly 1 MiB goes out, one byte more does not.
+    let padded = |id: u64, len: usize| {
+        let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"x","params":{{"blob":""#);
+        let tail = r#""}}"#;
+        format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()))
+    };
+    server.seen.lock().expect("seen").clear();
+    let (_, replies) = server
+        .run(
+            "ok",
+            Some(TOKEN),
+            Arc::clone(&store),
+            &format!(
+                "{}
+{}
+",
+                padded(20, 1024 * 1024),
+                padded(21, 1024 * 1024 + 1)
+            ),
+        )
+        .await?;
+    assert_eq!(server.seen.lock().expect("seen").len(), 1);
+    assert!(replies[0]["result"].is_object(), "{}", replies[0]);
+    assert_eq!(replies[1]["id"], 21);
+    assert_eq!(error_of(&replies[1]), (-32003, "PAYLOAD_TOO_LARGE"));
+
+    // A 401 whose body stalls is still NOT_PAIRED, promptly.
+    let started = std::time::Instant::now();
+    let (_, replies) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.run(
+            "stall-401",
+            Some(TOKEN),
+            Arc::clone(&store),
+            &format!("{}\n", request(9)),
+        ),
+    )
+    .await??;
+    assert_eq!(error_of(&replies[0]), (-32001, "NOT_PAIRED"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     Ok(())
 }

@@ -25,8 +25,8 @@ pub const SERVICE: &str = "mrlstr";
 pub const DEFAULT_CLIENT: &str = "default";
 /// Discovery file format version this bridge understands.
 pub const DISCOVERY_VERSION: u64 = 1;
-/// Largest stdio line the bridge forwards; the server caps bodies at 1 MiB.
-const MAX_LINE: usize = 1024 * 1024 + 1024;
+/// Largest stdio line the bridge forwards: the server's 1 MiB body cap.
+const MAX_LINE: usize = 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Command-line options.
@@ -190,6 +190,10 @@ impl Bridge {
         };
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            // No keep-alive: a stopped server then fails as a refused connect
+            // on every platform instead of a reset on a stale pooled socket.
+            .pool_max_idle_per_host(0)
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|error| format!("cannot build the HTTP client: {error}"))?;
@@ -224,32 +228,44 @@ impl Bridge {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut lines = BufReader::with_capacity(64 * 1024, input).split(b'\n');
+        let mut reader = BufReader::with_capacity(64 * 1024, input);
         loop {
-            let line = match lines.next_segment().await {
+            let line = match read_line_capped(&mut reader, MAX_LINE).await {
                 Ok(Some(line)) => line,
                 Ok(None) => return Outcome::Closed,
                 Err(_) => return Outcome::Io,
             };
+            let line = match line {
+                Line::Whole(line) => line,
+                Line::TooLong { id } => {
+                    if let Some(id) = id
+                        && write_line(
+                            &mut output,
+                            Failure::TooLarge.json_rpc(&id).to_string().as_bytes(),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return Outcome::Io;
+                    }
+                    continue;
+                }
+            };
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let id = request_id(&line);
-            let reply = if line.len() > MAX_LINE {
-                Some(Err(Failure::TooLarge))
-            } else {
-                self.forward(&line).await
-            };
-            match reply {
+            let frame = Frame::parse(&line);
+            match self.forward(&line, &frame).await {
                 Some(Ok(bytes)) => {
-                    if write_line(&mut output, &bytes).await.is_err() {
+                    // A notification gets no reply, whatever the server sent.
+                    if frame.id.is_some() && write_line(&mut output, &bytes).await.is_err() {
                         return Outcome::Io;
                     }
                 }
                 Some(Err(failure)) => {
                     let fatal = failure == Failure::NotRunning;
-                    if let Some(id) = id {
-                        let body = failure.json_rpc(&id).to_string();
+                    if let Some(id) = &frame.id {
+                        let body = failure.json_rpc(id).to_string();
                         if write_line(&mut output, body.as_bytes()).await.is_err() {
                             return Outcome::Io;
                         }
@@ -265,7 +281,7 @@ impl Bridge {
 
     /// POST one message; `None` means the server answered with no body
     /// (a notification was accepted).
-    async fn forward(&mut self, body: &[u8]) -> Option<Result<Vec<u8>, Failure>> {
+    async fn forward(&mut self, body: &[u8], frame: &Frame) -> Option<Result<Vec<u8>, Failure>> {
         let mut request = self
             .client
             .post(&self.url)
@@ -276,34 +292,48 @@ impl Bridge {
             )
             .body(body.to_vec());
         if let Some(token) = &self.token {
-            let value = HeaderValue::from_str(&format!("Bearer {}", token.as_str())).ok()?;
+            // A token that cannot be a header value is answered, not dropped,
+            // and its bytes stay out of the reply.
+            let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", token.as_str())) else {
+                return Some(Err(Failure::BadToken));
+            };
             request = request.header(AUTHORIZATION, value);
         }
         let response = match request.send().await {
             Ok(response) => response,
-            Err(error) if error.is_connect() => return Some(Err(Failure::NotRunning)),
+            Err(error) if error.is_connect() || connection_lost(&error) => {
+                return Some(Err(Failure::NotRunning));
+            }
             Err(_) => return Some(Err(Failure::Transport)),
         };
         let status = response.status();
-        let Ok(bytes) = response.bytes().await else {
-            return Some(Err(Failure::Transport));
-        };
-        if status == StatusCode::ACCEPTED || (status.is_success() && bytes.is_empty()) {
-            return None;
-        }
+        // A failure body is never read: nothing in it is forwarded, and a
+        // stalled body must not turn a mapped status into TRANSPORT.
         if !status.is_success() {
             return Some(Err(Failure::from_status(status)));
         }
+        let Ok(bytes) = response.bytes().await else {
+            return Some(Err(Failure::Transport));
+        };
+        if status == StatusCode::ACCEPTED || bytes.is_empty() {
+            return None;
+        }
         let payload = unwrap_sse(&bytes);
-        self.learn_token(&payload);
+        if frame.pair_complete {
+            self.learn_token(&payload, frame.id.as_ref());
+        }
         Some(Ok(payload))
     }
 
-    /// Store the token out of a successful `pair_complete` result.
-    fn learn_token(&mut self, payload: &[u8]) {
+    /// Store the token out of a successful `pair_complete` result that
+    /// answers the `pair_complete` request just sent.
+    fn learn_token(&mut self, payload: &[u8], id: Option<&Value>) {
         let Ok(value) = serde_json::from_slice::<Value>(payload) else {
             return;
         };
+        if id.is_none_or(|id| value.get("id") != Some(id)) || value.get("error").is_some() {
+            return;
+        }
         let result = &value["result"];
         if result.is_null() || result["isError"].as_bool() == Some(true) {
             return;
@@ -322,6 +352,91 @@ impl Bridge {
     }
 }
 
+/// What the bridge needs to know about one stdio line.
+struct Frame {
+    /// The request id; `None` for a notification or unparseable input.
+    id: Option<Value>,
+    /// Whether this is a `tools/call` of `pair_complete`.
+    pair_complete: bool,
+}
+
+impl Frame {
+    fn parse(line: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return Self {
+                id: None,
+                pair_complete: false,
+            };
+        };
+        let id = value.get("id").filter(|id| !id.is_null()).cloned();
+        let pair_complete =
+            value["method"] == "tools/call" && value["params"]["name"] == "pair_complete";
+        Self { id, pair_complete }
+    }
+}
+
+/// One stdio line, or the id of one the cap cut short.
+enum Line {
+    Whole(Vec<u8>),
+    TooLong { id: Option<Value> },
+}
+
+/// Read one line holding at most `cap` bytes in memory. A longer line is
+/// drained without being kept; its id is recovered from the retained prefix
+/// when it was near the front, so the client still gets a reply.
+async fn read_line_capped<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    cap: usize,
+) -> std::io::Result<Option<Line>> {
+    let mut line = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() && !overflow {
+                return Ok(None);
+            }
+            break;
+        }
+        let (chunk, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (&available[..index], true),
+            None => (available, false),
+        };
+        let consumed = chunk.len() + usize::from(done);
+        if !overflow {
+            if line.len() + chunk.len() > cap {
+                overflow = true;
+                line.extend_from_slice(&chunk[..cap - line.len()]);
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    if overflow {
+        // The retained prefix is not valid JSON; find the id by a bounded
+        // scan of its leading object keys.
+        let id = leading_id(&line);
+        return Ok(Some(Line::TooLong { id }));
+    }
+    Ok(Some(Line::Whole(line)))
+}
+
+/// The `"id"` member of a JSON object prefix, when it precedes any nested
+/// value; good enough to correlate an over-long request.
+fn leading_id(prefix: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(&prefix[..prefix.len().min(4096)]).ok()?;
+    let start = text.find("\"id\"")?;
+    let rest = text[start + 4..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let end = rest.find([',', '}'])?;
+    serde_json::from_str(rest[..end].trim()).ok()
+}
 /// `(url, profile)` out of a discovery file, with the loopback check.
 ///
 /// # Errors
@@ -371,6 +486,7 @@ enum Failure {
     RateLimited,
     NotRunning,
     Transport,
+    BadToken,
     Other(u16),
 }
 
@@ -393,6 +509,7 @@ impl Failure {
             Self::RateLimited => (-32004, "Rate limited", "RATE_LIMITED"),
             Self::NotRunning => (-32005, "Mr. Lister is not running", "NOT_RUNNING"),
             Self::Transport => (-32006, "Mr. Lister did not answer", "TRANSPORT"),
+            Self::BadToken => (-32007, "The stored token is malformed", "BAD_TOKEN"),
             Self::Other(_) => (-32000, "Mr. Lister refused the request", "HTTP_ERROR"),
         };
         let mut data = json!({ "code": data });
@@ -407,15 +524,29 @@ impl Failure {
     }
 }
 
-/// The `id` of a JSON-RPC request line; `None` for a notification or
-/// unparseable input (which then gets no reply, as the spec says).
-fn request_id(line: &[u8]) -> Option<Value> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    let id = value.get("id")?;
-    if id.is_null() {
-        return None;
+/// Whether a send failure means the server is gone: an I/O error of a
+/// connection kind anywhere in the source chain.
+fn connection_lost(error: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
+        UnexpectedEof,
+    };
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | NotConnected
+                    | UnexpectedEof
+            );
+        }
+        source = current.source();
     }
-    Some(id.clone())
+    false
 }
 
 /// The JSON-RPC payload out of a JSON or SSE answer. The server answers a

@@ -20,6 +20,7 @@ axum.workspace = true
 mrlstr-core = { workspace = true, features = ["test-seams"] }
 mrlstr-mcp.workspace = true
 tempfile.workspace = true
+tokio-stream = "0.1"
 
 [lints]
 workspace = true

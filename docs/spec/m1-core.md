@@ -552,10 +552,14 @@ pub enum Error {
 `Permission` names the first denied path of the actual tree diff and the
 `RuleLevel` (`none`, `read`, `propose`, `write`) the Grant gives it, so a
 later Proposal flow can distinguish Propose from None. `Conflict` carries the
-conflicting Item ULIDs and the conflicting paths (empty when a manifest or
-Context Entry conflicts); `HeadMoved` reports a lost publish race;
-`Validation` carries a message that never names a path. Context operations
-take a `Space` by shared reference because the write lock lives inside it.
+conflicting Item ULIDs in `items` and the conflicting paths in `paths`; a
+manifest or Context Entry conflict has no Item ULID, so `items` is empty and
+`paths` names it. `HeadMoved` reports a lost publish race. `Validation`
+carries a core diagnostic that may name a path; it is the MCP boundary, not
+this type, that keeps paths out of Agent replies by forwarding only an
+allowlist of fixed messages and replacing the rest with a generic one.
+Context operations take a `Space` by shared reference because the write lock
+lives inside it.
 Internal raw query is read-only, parameterized, and never exposed to clients;
 the Actor's visible Spaces constrain results. Storage diagnostics accompany
 errors; this enum is the requested domain shape, not a decision to hide I/O

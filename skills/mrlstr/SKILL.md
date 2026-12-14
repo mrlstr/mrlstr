@@ -26,8 +26,11 @@ configuration: the bridge keeps it in the OS keychain after pairing.
 3. Call `pair_complete` with the request id and the code. The bridge stores
    the token; from now on every call is authenticated.
 
-The code expires after a few minutes and locks after five wrong attempts. If
-`pair_complete` returns `PAIRING`, read the reason and ask the user again.
+A wrong code returns `VALIDATION` with `attempts_left`; ask the user to read
+it again. The code expires after five minutes and locks after five wrong
+attempts: `PAIRING_EXPIRED` or `PAIRING_LOCKED` means that request is gone,
+so start over with a new `pair_request`. `VALIDATION` with the hint "the user
+has not approved yet" means wait for the approval, then retry.
 
 ## Start every session
 
