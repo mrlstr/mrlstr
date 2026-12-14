@@ -1,9 +1,22 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "M0 shell has no frontend IPC permissions",
+  "description": "The Agents page: twelve app commands, no plugin permissions",
   "windows": [
     "main"
   ],
-  "permissions": []
+  "permissions": [
+    "allow-agents-list",
+    "allow-pairing-requests-list",
+    "allow-spaces-list",
+    "allow-pairing-approve",
+    "allow-pairing-deny",
+    "allow-pairing-deny-all",
+    "allow-agent-create",
+    "allow-agent-revoke",
+    "allow-agent-set-grants",
+    "allow-agents-pause",
+    "allow-audit-recent",
+    "allow-server-status"
+  ]
 }

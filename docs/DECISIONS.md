@@ -2,6 +2,15 @@
 
 Design questions settled in conversation. Each entry says what was decided and why; ADRs under docs/adr/ hold the hard-to-reverse ones.
 
+## 2026-12-14: #55, #56 desktop IPC and the Agents page
+
+- The twelve commands are plain methods on `AppState` (`apps/desktop/src-tauri/src/agents_page.rs`); `lib.rs` wraps each as a `#[tauri::command]` that runs it on `spawn_blocking`. Tests drive `AppState` directly against a real Profile and server without Tauri, so the command surface, observer mode, and secret handling are covered by `cargo nextest` on every platform.
+- `src/commands.rs` is the single list of command names; `build.rs` includes it to declare the app manifest, and the `ipc` test checks `capabilities/default.json` lists exactly `allow-<command>` for each, so the three cannot drift apart.
+- A window that cannot take `mcp.lock` launches as an observer: `AppState` has no `ServerHandle`, `server_status().url` is `null`, and the seven mutating commands return `DISABLED` before touching core. Read-only commands keep working against the same `grants.db`.
+- The page offers two levels, Read and Write; `propose` is refused with `VALIDATION` until Proposals land in M4. Existing Agents with Propose still display it.
+- Secrets reach the webview as plain strings in the command reply, are placed in one DOM node (the Pairing Code card, the token snippet card), and are removed when the human presses Done or the card re-renders. The Pairing Code is also spoken through the `aria-live="polite"` region, digit by digit.
+- `src/mock.ts` is a dev-only stand-in for `window.__TAURI_INTERNALS__` (`?mock`, `&observer`, `&flood`) so the page can be reviewed in a plain browser; `main.ts` imports it only under `import.meta.env.DEV`, and the production bundle was checked not to contain it.
+- Launch Profile selection follows the spec: `--profile <name>` under `~/MrLister`, else the first directory there holding `mrlstr.toml`. A failed launch still opens the window; every command then returns the launch error so the page can explain it.
 ## 2026-12-14: #52, #53, #54 tool bodies, #42 Views and choices
 
 - `query_items` in M3 pages `item::all` ordered by sort key then ULID, as the m3-mcp contract says; the index-backed `query::items` stays the desktop path until filters reach MCP. Its cursor is base64 of `list\nsort\nid` and names the List, so a cursor replayed against another List is `VALIDATION` instead of a silent wrong page. Any `filter` or `sort` argument is `VALIDATION` with the hint "filters arrive in M2".

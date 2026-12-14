@@ -2419,8 +2419,15 @@ dependencies = [
 name = "mrlstr-desktop"
 version = "0.1.0"
 dependencies = [
+ "mrlstr-core",
+ "mrlstr-mcp",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
+ "tokio",
+ "ulid",
 ]
 
 [[package]]

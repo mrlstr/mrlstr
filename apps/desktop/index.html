@@ -7,11 +7,73 @@
     <script type="module" src="/src/main.ts"></script>
   </head>
   <body>
-    <main class="container">
+    <a class="skip" href="#agents">Skip to Agents</a>
+    <header class="masthead">
       <p class="eyebrow">Your lists. Your files.</p>
       <h1>Mr. Lister</h1>
-      <p>A tidy place for you and your agents to work together.</p>
-      <p class="status" role="status">The desktop foundation is ready. Lists arrive in M1.</p>
+    </header>
+    <main id="agents" class="container" tabindex="-1" aria-labelledby="agents-title">
+      <h2 id="agents-title">Agents</h2>
+      <p class="status" role="status" id="server-status">Starting...</p>
+      <div id="live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+      <section id="pairing" aria-labelledby="pairing-title">
+        <div class="section-head">
+          <h3 id="pairing-title">Pairing requests</h3>
+          <button type="button" id="deny-all" class="danger" hidden>Deny all</button>
+        </div>
+        <ul id="pairing-list" class="cards" aria-describedby="pairing-empty"></ul>
+        <p id="pairing-empty" class="muted">No agent is asking to pair.</p>
+      </section>
+      <section id="agents-section" aria-labelledby="list-title">
+        <div class="section-head">
+          <h3 id="list-title">Paired agents</h3>
+          <div class="actions">
+            <button type="button" id="pause" aria-pressed="false">Pause agents</button>
+            <button type="button" id="add-agent" aria-expanded="false" aria-controls="add-form">Add agent</button>
+          </div>
+        </div>
+        <form id="add-form" class="panel" hidden>
+          <h4>New agent</h4>
+          <div class="field">
+            <label for="agent-name">Name</label>
+            <input id="agent-name" name="name" required maxlength="64" autocomplete="off" placeholder="Claude Code" />
+          </div>
+          <div class="field">
+            <label for="agent-instance">Instance (optional)</label>
+            <input id="agent-instance" name="instance" maxlength="64" autocomplete="off" placeholder="laptop" />
+          </div>
+          <fieldset>
+            <legend>Spaces</legend>
+            <div id="add-spaces" class="grants"></div>
+          </fieldset>
+          <div class="actions">
+            <button type="submit">Create agent</button>
+            <button type="button" id="add-cancel">Cancel</button>
+          </div>
+        </form>
+        <ul id="agent-list" class="cards"></ul>
+        <p id="agents-empty" class="muted">No agent is paired yet.</p>
+      </section>
+      <section id="audit" aria-labelledby="audit-title">
+        <h3 id="audit-title">Recent audit events</h3>
+        <table id="audit-table">
+          <caption class="visually-hidden">Denials and security-relevant actions, newest first</caption>
+          <thead>
+            <tr><th scope="col">When</th><th scope="col">Agent</th><th scope="col">Tool</th><th scope="col">Code</th><th scope="col">Count</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p id="audit-empty" class="muted">Nothing to report.</p>
+      </section>
     </main>
+    <template id="grant-row">
+      <div class="grant-row">
+        <label class="grant-space"><input type="checkbox" class="grant-check" /> <span class="grant-name"></span></label>
+        <select class="grant-level" aria-label="Level" disabled>
+          <option value="write" selected>Write</option>
+          <option value="read">Read</option>
+        </select>
+      </div>
+    </template>
   </body>
 </html>
